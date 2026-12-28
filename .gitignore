@@ -1,0 +1,55 @@
+# Rust build output (Cargo.lock is intentionally tracked for this application).
+/target/
+
+# Local AI-agent guidance, configuration, and session artifacts.
+AGENTS.md
+AGENTS.local.md
+CLAUDE.md
+CLAUDE.local.md
+GEMINI.md
+.pi/
+.agents/
+.claude/
+.codex/
+.cursor/
+/.pi-loop.json*
+
+# Machine-specific editor configuration.
+.vscode/
+.idea/
+*.code-workspace
+
+# Credentials and local configuration. Examples must contain placeholders only.
+.env
+.env.*
+!.env.example
+*.key
+*.pem
+*.p12
+*.pfx
+/config.local.toml
+
+# Personal data, screenshots, private notes, and unreviewed third-party assets.
+/local/
+/runtime/
+/captures/
+/assets/local/
+/docs/private/
+*.sqlite
+*.sqlite3
+*.sqlite-wal
+*.sqlite-shm
+*.sqlite3-wal
+*.sqlite3-shm
+*.db
+*.db-wal
+*.db-shm
+*.log
+
+# OS and editor temporary files.
+.DS_Store
+Thumbs.db
+Desktop.ini
+*.swp
+*.swo
+*~

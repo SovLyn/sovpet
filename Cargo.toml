@@ -1,0 +1,26 @@
+[package]
+name = "sovpet"
+version = "0.1.0"
+edition = "2024"
+authors = ["SovLyn"]
+description = "A lightweight desktop companion, primarily written in Rust."
+readme = "README.md"
+license-file = "LICENSE"
+publish = false
+# Keep packaging explicit: local guidance, credentials, and user data stay out.
+include = [
+    "Cargo.toml",
+    "Cargo.lock",
+    "LICENSE",
+    "README.md",
+    "src/**/*.rs",
+    "docs/requirements.md",
+    "docs/architecture.md",
+    "docs/roadmap.md",
+    "docs/development.md",
+    "docs/privacy.md",
+    "docs/skins.md",
+    "assets/README.md",
+]
+
+[dependencies]
