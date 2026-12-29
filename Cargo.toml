@@ -22,6 +22,7 @@ include = [
     "docs/skins.md",
     "assets/README.md",
     "assets/sprout.png",
+    "assets/sprout-happy.png",
 ]
 
 [target.'cfg(windows)'.dependencies]

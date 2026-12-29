@@ -1,12 +1,13 @@
 // SPDX-License-Identifier: LicenseRef-MITNC-1.1
 // Rights-Reserved: TDM reserved under EU 2019/790 Art. 4(3), subject to LICENSE
 
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 
 use anyhow::Result;
 use gpui::{
-    App, Context, MouseButton, RenderImage, TitlebarOptions, Window, WindowBackgroundAppearance,
-    WindowBounds, WindowKind, WindowOptions, div, img, prelude::*, px, size,
+    App, Context, MouseButton, MouseMoveEvent, Pixels, Point, RenderImage, Task, Timer,
+    TitlebarOptions, Window, WindowBackgroundAppearance, WindowBounds, WindowKind, WindowOptions,
+    div, img, prelude::*, px, size,
 };
 use image::{Frame, ImageFormat};
 
@@ -14,9 +15,55 @@ use crate::platform;
 
 const SIDE: i32 = 192;
 const SPROUT: &[u8] = include_bytes!("../assets/sprout.png");
+const HAPPY: &[u8] = include_bytes!("../assets/sprout-happy.png");
+
+struct Press {
+    grab: Point<Pixels>,
+    dragged: bool,
+}
+
+impl Press {
+    fn motion(&mut self, position: Point<Pixels>) -> Option<Point<Pixels>> {
+        // Client coordinates move with the window: always keep the grab point fixed.
+        let delta = position - self.grab;
+        self.dragged |= f32::from(delta.x).hypot(f32::from(delta.y)) >= 4.0;
+        self.dragged.then_some(delta)
+    }
+}
 
 struct Pet {
     idle: Arc<RenderImage>,
+    happy: Arc<RenderImage>,
+    press: Option<Press>,
+    reaction: Option<Task<()>>,
+}
+
+impl Pet {
+    fn mouse_move(&mut self, event: &MouseMoveEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if event.pressed_button != Some(MouseButton::Left) {
+            self.press = None;
+            return;
+        }
+        if let Some(press) = &mut self.press
+            && let Some(delta) = press.motion(event.position)
+            && let Err(error) = platform::move_pet(window, cx, delta, event.position)
+        {
+            self.press = None;
+            eprintln!("Could not move Sovpet: {error:#}");
+        }
+    }
+
+    fn react(&mut self, cx: &mut Context<Self>) {
+        // Replacing the task cancels the previous timeout. No idle animation loop.
+        self.reaction = Some(cx.spawn(async |this, cx| {
+            Timer::after(Duration::from_millis(900)).await;
+            let _ = this.update(cx, |pet, cx| {
+                pet.reaction = None;
+                cx.notify();
+            });
+        }));
+        cx.notify();
+    }
 }
 
 fn load_image(png: &[u8]) -> Result<Arc<RenderImage>> {
@@ -31,6 +78,9 @@ fn load_image(png: &[u8]) -> Result<Arc<RenderImage>> {
 pub fn open(cx: &mut App) -> Result<()> {
     let pet = Pet {
         idle: load_image(SPROUT)?,
+        happy: load_image(HAPPY)?,
+        press: None,
+        reaction: None,
     };
     let side = px(SIDE as f32);
     let options = WindowOptions {
@@ -87,17 +137,47 @@ pub fn open(cx: &mut App) -> Result<()> {
 }
 
 impl Render for Pet {
-    fn render(&mut self, window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         // A hidden Win32 window initially reports CW_USEDEFAULT instead of a size.
         let viewport = window.viewport_size();
         if viewport.width <= px(0.) || viewport.height <= px(0.) {
             return div();
         }
+        let image = if self.reaction.is_some() {
+            &self.happy
+        } else {
+            &self.idle
+        };
         div()
             .size_full()
+            .cursor_pointer()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|pet, event: &gpui::MouseDownEvent, _, _| {
+                    pet.press = Some(Press {
+                        grab: event.position,
+                        dragged: false,
+                    });
+                }),
+            )
+            .on_mouse_move(cx.listener(Self::mouse_move))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|pet, event: &gpui::MouseUpEvent, _, cx| {
+                    if let Some(mut press) = pet.press.take()
+                        && press.motion(event.position).is_none()
+                    {
+                        pet.react(cx);
+                    }
+                }),
+            )
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|pet, _, _, _| pet.press = None),
+            )
             .on_mouse_up(MouseButton::Right, |_, window, _| window.remove_window())
             .child(
-                img(self.idle.clone())
+                img(image.clone())
                     .size_full()
                     .object_fit(gpui::ObjectFit::Fill),
             )
@@ -107,6 +187,36 @@ impl Render for Pet {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_drag_never_becomes_a_click_when_the_pet_catches_up() {
+        let grab = gpui::point(px(50.), px(60.));
+        let mut press = Press {
+            grab,
+            dragged: false,
+        };
+        assert_eq!(press.motion(gpui::point(px(51.), px(58.))), None);
+        assert_eq!(
+            press.motion(gpui::point(px(50.), px(56.))),
+            Some(gpui::point(px(0.), px(-4.)))
+        );
+        assert!(press.motion(grab).is_some());
+    }
+
+    #[test]
+    fn expressions_share_one_hit_region() {
+        let idle = load_image(SPROUT).unwrap();
+        let happy = load_image(HAPPY).unwrap();
+        assert_eq!(idle.size(0), happy.size(0));
+        let a = idle.as_bytes(0).unwrap();
+        let b = happy.as_bytes(0).unwrap();
+        assert!(
+            a.chunks_exact(4)
+                .zip(b.chunks_exact(4))
+                .all(|(x, y)| x[3] == y[3])
+        );
+        assert!(a != b);
+    }
 
     #[test]
     fn embedded_pet_has_transparent_padding_and_an_opaque_center() {

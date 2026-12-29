@@ -1,6 +1,7 @@
 # 美术资源
 
-`sprout.png` 是本项目原创的「芽芽」小猫待机图，384 × 384、透明 RGBA PNG，适用仓库 [LICENSE](../LICENSE)。
+`sprout.png`（待机）和 `sprout-happy.png`（眯眼笑）是本项目原创的「芽芽」小猫，适用仓库 [LICENSE](../LICENSE)。
+两张图均为 384 × 384 透明 RGBA PNG，共享同一轮廓。
 图片编译进可执行文件，原型不需要外部资源目录。
 
 - 皮肤方向见 [资源包草案](../docs/skins.md)。
