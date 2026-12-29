@@ -9,16 +9,17 @@ use gpui::{
     TitlebarOptions, Window, WindowBackgroundAppearance, WindowBounds, WindowKind, WindowOptions,
     div, img, prelude::*, px, size,
 };
-use image::{Frame, ImageFormat, RgbaImage};
+use image::{Frame, RgbaImage};
 
-use crate::platform::{
-    self,
-    tray::{Command, Tray},
+use crate::{
+    platform::{
+        self,
+        tray::{Command, Tray},
+    },
+    skin::Skin,
 };
 
 const SIDE: i32 = 192;
-const SPROUT: &[u8] = include_bytes!("../assets/sprout.png");
-const HAPPY: &[u8] = include_bytes!("../assets/sprout-happy.png");
 
 struct Press {
     grab: Point<Pixels>,
@@ -36,7 +37,7 @@ impl Press {
 
 struct Pet {
     idle: Arc<RenderImage>,
-    happy: Arc<RenderImage>,
+    happy: Option<Arc<RenderImage>>,
     press: Option<Press>,
     reaction: Option<Task<()>>,
     tray: Tray,
@@ -58,6 +59,9 @@ impl Pet {
     }
 
     fn react(&mut self, cx: &mut Context<Self>) {
+        if self.happy.is_none() {
+            return;
+        }
         // Replacing the task cancels the previous timeout. No idle animation loop.
         self.reaction = Some(cx.spawn(async |this, cx| {
             Timer::after(Duration::from_millis(900)).await;
@@ -70,10 +74,6 @@ impl Pet {
     }
 }
 
-fn decode(png: &[u8]) -> Result<RgbaImage> {
-    Ok(image::load_from_memory_with_format(png, ImageFormat::Png)?.into_rgba8())
-}
-
 fn render_image(mut pixels: RgbaImage) -> Arc<RenderImage> {
     // GPUI's RenderImage expects BGRA. Decode and convert once, never in render().
     for pixel in pixels.pixels_mut() {
@@ -82,13 +82,12 @@ fn render_image(mut pixels: RgbaImage) -> Arc<RenderImage> {
     Arc::new(RenderImage::new([Frame::new(pixels)]))
 }
 
-pub fn open(cx: &mut App) -> Result<()> {
-    let idle = decode(SPROUT)?;
-    let (tray, events) = Tray::install(&idle)?;
+pub fn open(cx: &mut App, skin: Skin) -> Result<()> {
+    let (tray, events) = Tray::install(&skin.idle)?;
     let pet = Pet {
         tray,
-        idle: render_image(idle),
-        happy: render_image(decode(HAPPY)?),
+        idle: render_image(skin.idle),
+        happy: skin.happy.map(render_image),
         press: None,
         reaction: None,
     };
@@ -172,11 +171,11 @@ impl Render for Pet {
         if viewport.width <= px(0.) || viewport.height <= px(0.) {
             return div();
         }
-        let image = if self.reaction.is_some() {
-            &self.happy
-        } else {
-            &self.idle
-        };
+        let image = self
+            .reaction
+            .as_ref()
+            .and(self.happy.as_ref())
+            .unwrap_or(&self.idle);
         div()
             .size_full()
             .cursor_pointer()
@@ -237,8 +236,9 @@ mod tests {
 
     #[test]
     fn expressions_share_one_hit_region() {
-        let idle = render_image(decode(SPROUT).unwrap());
-        let happy = render_image(decode(HAPPY).unwrap());
+        let skin = Skin::embedded().unwrap();
+        let idle = render_image(skin.idle);
+        let happy = render_image(skin.happy.unwrap());
         assert_eq!(idle.size(0), happy.size(0));
         let a = idle.as_bytes(0).unwrap();
         let b = happy.as_bytes(0).unwrap();
@@ -252,7 +252,7 @@ mod tests {
 
     #[test]
     fn embedded_pet_has_transparent_padding_and_an_opaque_center() {
-        let image = render_image(decode(SPROUT).unwrap());
+        let image = render_image(Skin::embedded().unwrap().idle);
         let pixels = image.as_bytes(0).unwrap();
         let width = SIDE as usize * 2;
         assert_eq!(pixels.len(), width * width * 4);
