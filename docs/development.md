@@ -32,6 +32,7 @@ cargo clippy --all-targets --locked -- -D warnings
 
 ```sh
 cargo test --locked --test windows_smoke -- --ignored
+cargo test --locked --bin sovpet platform::session -- --ignored
 cargo test --release --locked --test windows_smoke -- --ignored
 ```
 
@@ -42,11 +43,14 @@ cargo test --release --locked --test windows_smoke -- --ignored
 
 `cargo test --locked` 还会在临时目录交替替换两套待机图、重新加载并删除文件；这只验证加载器读到新文件且目录可清理，不代表测过长时间 GPU 资源回收。
 
+会话测试在未显示的测试窗口上查询本次会话的初始状态，向它发送锁屏与解锁消息，核实事件传递与销毁清理。它不会真的锁定桌面。
+
 仍需人工验证：
 
 1. 在浅色和深色背景上确认轮廓无黑底、边框和异常裁切。轻点应只短暂眯眼，拖动松开不应触发表情。
 2. 在编辑器中输入时试点透明处和拖动角色，检查焦点、任务栏、Alt-Tab；从实际托盘菜单退出。
 3. 在缩放比例不同的显示器间快速拖动，核对抓取点与透明区域；拔掉副屏后检查可见位置、隐藏状态和恢复入口。
+4. 分别在角色可见和隐藏时手动锁屏再解锁，检查没有续播旧表情、隐藏窗口未自动出现，并复测资源占用。
 
 ## 代码约定
 

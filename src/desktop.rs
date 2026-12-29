@@ -39,6 +39,8 @@ struct Pet {
     idle: Arc<RenderImage>,
     happy: Option<Arc<RenderImage>>,
     press: Option<Press>,
+    visible: bool,
+    unlocked: bool,
     reaction: Option<Task<()>>,
     tray: Tray,
 }
@@ -58,8 +60,35 @@ impl Pet {
         }
     }
 
+    fn watch_session(window: &Window, cx: &mut Context<Self>) -> Result<()> {
+        let states = platform::session::watch(window)?;
+        cx.spawn(async move |this, cx| {
+            while let Ok(unlocked) = states.recv().await {
+                let updated = this.update(cx, |pet, cx| {
+                    if pet.unlocked != unlocked {
+                        pet.unlocked = unlocked;
+                        pet.reset_motion(cx);
+                    }
+                });
+                if updated.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+        Ok(())
+    }
+
+    fn reset_motion(&mut self, cx: &mut Context<Self>) {
+        self.press = None;
+        self.reaction = None;
+        if self.visible && self.unlocked {
+            cx.notify();
+        }
+    }
+
     fn react(&mut self, cx: &mut Context<Self>) {
-        if self.happy.is_none() {
+        if !self.visible || !self.unlocked || self.happy.is_none() {
             return;
         }
         // Replacing the task cancels the previous timeout. No idle animation loop.
@@ -89,6 +118,8 @@ pub fn open(cx: &mut App, skin: Skin) -> Result<()> {
         idle: render_image(skin.idle),
         happy: skin.happy.map(render_image),
         press: None,
+        visible: false,
+        unlocked: false,
         reaction: None,
     };
     let side = px(SIDE as f32);
@@ -115,6 +146,9 @@ pub fn open(cx: &mut App, skin: Skin) -> Result<()> {
     .detach();
     let handle = cx.open_window(options, |window, cx| {
         cx.new(|cx: &mut Context<Pet>| {
+            if let Err(error) = Pet::watch_session(window, cx) {
+                eprintln!("Sovpet 无法监听锁屏，已暂停动画：{error:#}");
+            }
             let mut last_size = None;
             cx.observe_window_bounds(window, move |pet, window, _| {
                 let size = window
@@ -141,22 +175,28 @@ pub fn open(cx: &mut App, skin: Skin) -> Result<()> {
             let _ = cx.update(|cx| cx.quit());
             return;
         }
+        let _ = handle.update(cx, |pet, _, cx| {
+            pet.visible = true;
+            pet.reset_motion(cx);
+        });
         while let Ok(command) = events.recv().await {
             if matches!(command, Command::Quit) {
                 let _ = handle.update(cx, |_, window, _| window.remove_window());
                 break;
             }
-            if handle
-                .update(cx, |pet, _, _| {
-                    pet.press = None;
-                    pet.reaction = None;
-                })
-                .is_err()
-            {
-                break;
-            }
-            if let Err(error) = platform::change_visibility(handle.into(), cx, command) {
-                platform::report_error(&format!("Sovpet 显示切换失败：{error:#}"));
+            match platform::change_visibility(handle.into(), cx, command) {
+                Ok(visible) => {
+                    if handle
+                        .update(cx, |pet, _, cx| {
+                            pet.visible = visible;
+                            pet.reset_motion(cx);
+                        })
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+                Err(error) => platform::report_error(&format!("Sovpet 显示切换失败：{error:#}")),
             }
         }
     })

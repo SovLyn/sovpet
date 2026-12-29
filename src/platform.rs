@@ -3,6 +3,7 @@
 
 //! Native Windows behavior for the GPUI-owned desktop window.
 
+pub mod session;
 pub mod shape;
 pub mod tray;
 
@@ -78,7 +79,7 @@ pub fn change_visibility(
     handle: AnyWindowHandle,
     cx: &mut AsyncApp,
     command: tray::Command,
-) -> Result<()> {
+) -> Result<bool> {
     let hwnd = handle.update(cx, |_, window, _| hwnd(window))??;
     let flags = SWP_NOACTIVATE | SWP_NOSIZE | SWP_NOOWNERZORDER;
     if matches!(command, tray::Command::Toggle) && !unsafe { IsWindowVisible(hwnd) }.as_bool() {
@@ -98,6 +99,7 @@ pub fn change_visibility(
             )?;
         }
         handle.update(cx, |_, window, _| window.refresh())?;
+        Ok(true)
     } else {
         unsafe {
             SetWindowPos(
@@ -110,8 +112,8 @@ pub fn change_visibility(
                 flags | SWP_NOZORDER | SWP_NOMOVE | SWP_HIDEWINDOW,
             )?
         };
+        Ok(false)
     }
-    Ok(())
 }
 
 fn work_area(monitor: HMONITOR) -> Result<RECT> {
