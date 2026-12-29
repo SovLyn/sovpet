@@ -14,6 +14,7 @@ include = [
     "LICENSE",
     "README.md",
     "src/**/*.rs",
+    "tests/windows_smoke.rs",
     "docs/requirements.md",
     "docs/architecture.md",
     "docs/roadmap.md",

@@ -60,7 +60,8 @@ cargo test --locked
 cargo clippy --all-targets --locked -- -D warnings
 ```
 
-单元测试不能替代真实桌面上的交互验证。
+交互式 Windows 桌面另可执行 `cargo test --locked --test windows_smoke -- --ignored`，会短暂弹出小猫并自动关闭。
+测试覆盖范围、人工复核项与 Release 占用记录见 [开发文档](docs/development.md)。
 
 ## 技术方向
 
