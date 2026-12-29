@@ -24,6 +24,8 @@ include = [
     "assets/README.md",
     "assets/sprout.png",
     "assets/sprout-happy.png",
+    "assets/sprout-blink-1.png",
+    "assets/sprout-blink-2.png",
     "assets/snowcap/skin.toml",
     "assets/snowcap/idle.png",
 ]

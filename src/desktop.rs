@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: LicenseRef-MITNC-1.1
 // Rights-Reserved: TDM reserved under EU 2019/790 Art. 4(3), subject to LICENSE
 
-use std::{sync::Arc, time::Duration};
+mod motion;
+
+use std::sync::Arc;
 
 use anyhow::Result;
 use gpui::{
@@ -10,13 +12,14 @@ use gpui::{
     div, img, prelude::*, px, size,
 };
 use image::{Frame, RgbaImage};
+use motion::{Motion, Pose};
 
 use crate::{
     platform::{
         self,
         tray::{Command, Tray},
     },
-    skin::Skin,
+    skin::{Blink, Skin},
 };
 
 const SIDE: i32 = 192;
@@ -38,10 +41,10 @@ impl Press {
 struct Pet {
     idle: Arc<RenderImage>,
     happy: Option<Arc<RenderImage>>,
+    blink: Option<Blink<Arc<RenderImage>>>,
     press: Option<Press>,
-    visible: bool,
-    unlocked: bool,
-    reaction: Option<Task<()>>,
+    motion: Motion,
+    timer: Option<Task<()>>,
     tray: Tray,
 }
 
@@ -65,8 +68,8 @@ impl Pet {
         cx.spawn(async move |this, cx| {
             while let Ok(unlocked) = states.recv().await {
                 let updated = this.update(cx, |pet, cx| {
-                    if pet.unlocked != unlocked {
-                        pet.unlocked = unlocked;
+                    if pet.motion.unlocked != unlocked {
+                        pet.motion.unlocked = unlocked;
                         pet.reset_motion(cx);
                     }
                 });
@@ -81,25 +84,21 @@ impl Pet {
 
     fn reset_motion(&mut self, cx: &mut Context<Self>) {
         self.press = None;
-        self.reaction = None;
-        if self.visible && self.unlocked {
-            cx.notify();
-        }
+        self.set_pose(Pose::Idle, cx);
     }
 
-    fn react(&mut self, cx: &mut Context<Self>) {
-        if !self.visible || !self.unlocked || self.happy.is_none() {
-            return;
+    fn set_pose(&mut self, pose: Pose, cx: &mut Context<Self>) {
+        let step = self.blink.as_ref().map(|b| b.frame_time);
+        // Replacing this single task cancels an interrupted blink or reaction.
+        self.timer = self.motion.enter(pose, step).map(|(delay, next)| {
+            cx.spawn(async move |this, cx| {
+                Timer::after(delay).await;
+                let _ = this.update(cx, |pet, cx| pet.set_pose(next, cx));
+            })
+        });
+        if self.motion.visible && self.motion.unlocked {
+            cx.notify();
         }
-        // Replacing the task cancels the previous timeout. No idle animation loop.
-        self.reaction = Some(cx.spawn(async |this, cx| {
-            Timer::after(Duration::from_millis(900)).await;
-            let _ = this.update(cx, |pet, cx| {
-                pet.reaction = None;
-                cx.notify();
-            });
-        }));
-        cx.notify();
     }
 }
 
@@ -117,10 +116,14 @@ pub fn open(cx: &mut App, skin: Skin) -> Result<()> {
         tray,
         idle: render_image(skin.idle),
         happy: skin.happy.map(render_image),
+        blink: skin.blink.map(|blink| Blink {
+            half: render_image(blink.half),
+            closed: render_image(blink.closed),
+            frame_time: blink.frame_time,
+        }),
         press: None,
-        visible: false,
-        unlocked: false,
-        reaction: None,
+        motion: Motion::default(),
+        timer: None,
     };
     let side = px(SIDE as f32);
     let options = WindowOptions {
@@ -176,7 +179,7 @@ pub fn open(cx: &mut App, skin: Skin) -> Result<()> {
             return;
         }
         let _ = handle.update(cx, |pet, _, cx| {
-            pet.visible = true;
+            pet.motion.visible = true;
             pet.reset_motion(cx);
         });
         while let Ok(command) = events.recv().await {
@@ -188,7 +191,7 @@ pub fn open(cx: &mut App, skin: Skin) -> Result<()> {
                 Ok(visible) => {
                     if handle
                         .update(cx, |pet, _, cx| {
-                            pet.visible = visible;
+                            pet.motion.visible = visible;
                             pet.reset_motion(cx);
                         })
                         .is_err()
@@ -211,11 +214,13 @@ impl Render for Pet {
         if viewport.width <= px(0.) || viewport.height <= px(0.) {
             return div();
         }
-        let image = self
-            .reaction
-            .as_ref()
-            .and(self.happy.as_ref())
-            .unwrap_or(&self.idle);
+        let image = match self.motion.pose {
+            Pose::Closing | Pose::Opening => self.blink.as_ref().map(|b| &b.half),
+            Pose::Closed => self.blink.as_ref().map(|b| &b.closed),
+            Pose::Happy => self.happy.as_ref(),
+            Pose::Idle => None,
+        }
+        .unwrap_or(&self.idle);
         div()
             .size_full()
             .cursor_pointer()
@@ -234,8 +239,9 @@ impl Render for Pet {
                 cx.listener(|pet, event: &gpui::MouseUpEvent, _, cx| {
                     if let Some(mut press) = pet.press.take()
                         && press.motion(event.position).is_none()
+                        && pet.happy.is_some()
                     {
-                        pet.react(cx);
+                        pet.set_pose(Pose::Happy, cx);
                     }
                 }),
             )
@@ -272,6 +278,60 @@ mod tests {
             Some(gpui::point(px(0.), px(-4.)))
         );
         assert!(press.motion(grab).is_some());
+    }
+
+    #[test]
+    #[ignore = "opens a real GPUI pet for six seconds; requires an unlocked desktop and Explorer tray"]
+    fn blink_then_hide_on_the_gpui_event_loop() {
+        use std::{cell::RefCell, rc::Rc, time::Duration};
+        let observed = Rc::new(RefCell::new(Vec::new()));
+        let poses = observed.clone();
+        let paused = Rc::new(std::cell::Cell::new(false));
+        let result = paused.clone();
+        gpui::Application::new().run(move |cx| {
+            // This is a real window. Isolate the idle sequence from any click
+            // during the observation period, which would preempt the blink.
+            let mut skin = Skin::embedded().unwrap();
+            skin.happy = None;
+            open(cx, skin).unwrap();
+            let handle = cx
+                .windows()
+                .into_iter()
+                .find_map(|w| w.downcast::<Pet>())
+                .unwrap();
+            cx.observe(&handle.entity(cx).unwrap(), move |entity, cx| {
+                let pet = entity.read(cx);
+                let mut poses = poses.borrow_mut();
+                if poses.last() != Some(&pet.motion.pose) {
+                    poses.push(pet.motion.pose);
+                    if poses.ends_with(&[Pose::Opening, Pose::Idle]) {
+                        pet.tray.hide_pet();
+                    }
+                }
+            })
+            .detach();
+            cx.spawn(async move |cx| {
+                Timer::after(Duration::from_secs(6)).await;
+                result.set(
+                    handle
+                        .read_with(cx, |pet, _| !pet.motion.visible && pet.timer.is_none())
+                        .unwrap_or(false),
+                );
+                let _ = handle.update(cx, |_, window, _| window.remove_window());
+            })
+            .detach();
+        });
+        assert_eq!(
+            observed.borrow().as_slice(),
+            &[
+                Pose::Idle,
+                Pose::Closing,
+                Pose::Closed,
+                Pose::Opening,
+                Pose::Idle
+            ]
+        );
+        assert!(paused.get());
     }
 
     #[test]

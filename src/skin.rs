@@ -7,7 +7,7 @@ mod package;
 #[cfg(test)]
 mod tests;
 
-use std::{io::Cursor, path::Path};
+use std::{io::Cursor, path::Path, time::Duration};
 
 use anyhow::{Context, Result, ensure};
 use image::RgbaImage;
@@ -24,6 +24,7 @@ struct Manifest {
     id: String,
     name: String,
     expressions: Expressions,
+    animations: Option<Animations>,
 }
 
 #[derive(Deserialize)]
@@ -33,16 +34,52 @@ struct Expressions {
     happy: Option<String>,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Animations {
+    blink: Option<BlinkSpec>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BlinkSpec {
+    // Read the full sequence: deserializing into a tuple can discard trailing paths.
+    frames: Vec<String>,
+    frame_ms: u64,
+    #[serde(default)]
+    repeat: bool,
+}
+
+pub struct Blink<T> {
+    pub half: T,
+    pub closed: T,
+    pub frame_time: Duration,
+}
+
 pub struct Skin {
     pub idle: RgbaImage,
     pub happy: Option<RgbaImage>,
+    pub blink: Option<Blink<RgbaImage>>,
 }
 
 impl Skin {
     pub fn embedded() -> Result<Self> {
         let idle = decode(include_bytes!("../assets/sprout.png"))?;
         let happy = decode(include_bytes!("../assets/sprout-happy.png"))?;
-        Self::new(idle, Some(happy))
+        let blink = Blink {
+            half: decode(include_bytes!("../assets/sprout-blink-1.png"))?,
+            closed: decode(include_bytes!("../assets/sprout-blink-2.png"))?,
+            frame_time: Duration::from_millis(60),
+        };
+        validate_idle(&idle)?;
+        validate_frame(&idle, &happy).context("happy")?;
+        validate_frame(&idle, &blink.half).context("blink-1")?;
+        validate_frame(&idle, &blink.closed).context("blink-2")?;
+        Ok(Self {
+            idle,
+            happy: Some(happy),
+            blink: Some(blink),
+        })
     }
 
     pub fn load(root: &Path) -> Result<Self> {
@@ -61,30 +98,63 @@ impl Skin {
         let idle = image(&manifest.expressions.idle)
             .context("无法加载 idle")?
             .context("缺少 idle 待机图")?;
+        validate_idle(&idle)?;
+        let expression = |path: &str| -> Result<Option<RgbaImage>> {
+            let frame = image(path)?;
+            if let Some(frame) = &frame {
+                validate_frame(&idle, frame)?;
+            }
+            Ok(frame)
+        };
         let happy = match manifest.expressions.happy {
-            Some(path) => image(&path).context("无法加载 happy")?,
+            Some(path) => expression(&path).context("无法加载 happy")?,
             None => None,
         };
-        Self::new(idle, happy)
-    }
-
-    fn new(idle: RgbaImage, happy: Option<RgbaImage>) -> Result<Self> {
-        let last = SIDE - 1;
-        ensure!(
-            [(0, 0), (0, last), (last, 0), (last, last)]
-                .into_iter()
-                .all(|(x, y)| idle[(x, y)][3] == 0)
-                && idle[(SIDE / 2, SIDE / 2)][3] == 255,
-            "idle 四角必须完全透明，中心必须完全不透明"
-        );
-        if let Some(frame) = &happy {
+        let blink = if let Some(spec) = manifest.animations.and_then(|a| a.blink) {
+            let [down, closed, up] = spec.frames.as_slice() else {
+                anyhow::bail!("blink 必须恰好指定三帧");
+            };
             ensure!(
-                idle.pixels().zip(frame.pixels()).all(|(a, b)| a[3] == b[3]),
-                "happy 的 alpha 必须与 idle 逐像素相同"
+                down == up && down != closed,
+                "blink 必须为半闭、闭眼、同一张半闭"
             );
-        }
-        Ok(Self { idle, happy })
+            ensure!(
+                !spec.repeat && (40..=120).contains(&spec.frame_ms),
+                "blink 不可循环，每帧限 40–120 ms"
+            );
+            // Validate both references even if one optional frame is missing.
+            let half = expression(down).context("无法加载 blink 半闭眼")?;
+            let closed = expression(closed).context("无法加载 blink 闭眼")?;
+            half.zip(closed).map(|(half, closed)| Blink {
+                half,
+                closed,
+                frame_time: Duration::from_millis(spec.frame_ms),
+            })
+        } else {
+            None
+        };
+        Ok(Self { idle, happy, blink })
     }
+}
+
+fn validate_idle(idle: &RgbaImage) -> Result<()> {
+    let last = SIDE - 1;
+    ensure!(
+        [(0, 0), (0, last), (last, 0), (last, last)]
+            .into_iter()
+            .all(|(x, y)| idle[(x, y)][3] == 0)
+            && idle[(SIDE / 2, SIDE / 2)][3] == 255,
+        "idle 四角必须完全透明，中心必须完全不透明"
+    );
+    Ok(())
+}
+
+fn validate_frame(idle: &RgbaImage, frame: &RgbaImage) -> Result<()> {
+    ensure!(
+        idle.pixels().zip(frame.pixels()).all(|(a, b)| a[3] == b[3]),
+        "同姿势表情的 alpha 必须与 idle 逐像素相同"
+    );
+    Ok(())
 }
 
 fn decode(bytes: &[u8]) -> Result<RgbaImage> {

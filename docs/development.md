@@ -33,6 +33,7 @@ cargo clippy --all-targets --locked -- -D warnings
 ```sh
 cargo test --locked --test windows_smoke -- --ignored
 cargo test --locked --bin sovpet platform::session -- --ignored
+cargo test --locked --bin sovpet blink_then_hide -- --ignored
 cargo test --release --locked --test windows_smoke -- --ignored
 ```
 
@@ -44,10 +45,11 @@ cargo test --release --locked --test windows_smoke -- --ignored
 `cargo test --locked` 还会在临时目录交替替换两套待机图、重新加载并删除文件；这只验证加载器读到新文件且目录可清理，不代表测过长时间 GPU 资源回收。
 
 会话测试在未显示的测试窗口上查询本次会话的初始状态，向它发送锁屏与解锁消息，核实事件传递与销毁清理。它不会真的锁定桌面。
+`blink_then_hide` 在真实 GPUI 窗口观察约 6 秒，核对待机、半闭、闭眼、半闭、待机的状态通知，随后经托盘通道隐藏并确认计时任务已释放。测试皮肤不带 `happy`，防止真实点击打断测试；它不验证屏幕实际合成效果。
 
 仍需人工验证：
 
-1. 在浅色和深色背景上确认轮廓无黑底、边框和异常裁切。轻点应只短暂眯眼，拖动松开不应触发表情。
+1. 在浅色和深色背景上确认轮廓无黑底、边框和异常裁切。观察几次眨眼，轻点应短暂微笑，拖动松开不应触发笑脸。
 2. 在编辑器中输入时试点透明处和拖动角色，检查焦点、任务栏、Alt-Tab；从实际托盘菜单退出。
 3. 在缩放比例不同的显示器间快速拖动，核对抓取点与透明区域；拔掉副屏后检查可见位置、隐藏状态和恢复入口。
 4. 分别在角色可见和隐藏时手动锁屏再解锁，检查没有续播旧表情、隐藏窗口未自动出现，并复测资源占用。
@@ -82,7 +84,7 @@ git ls-files --cached --others --exclude-standard
 
 ## Cargo 分发是独立的一道检查
 
-`Cargo.toml` 使用显式 `include` 白名单：Rust 源文件、指定测试、内置图片、公开文档和 LICENSE。
+`Cargo.toml` 使用显式 `include` 白名单：Rust 源文件、指定测试、内置图片、团雪示例包、公开文档和 LICENSE。
 不要将其随意扩大为整个工作目录或所有 Markdown 文件。
 本项目暂不发布到 crates.io，`publish = false` 是有意设置。
 
@@ -128,3 +130,18 @@ Windows 11 x64，单屏 144 DPI（150%），Release，GPUI 0.2.2。两张 384 ×
 CPU 取 `GetProcessTimes` 内核与用户时间差，不是整机百分比；内存为每段末尾 `K32GetProcessMemoryInfo` 快照。
 GPU 取该进程的 Windows 性能计数器，每段采样 5 次，整数引擎利用率均显示 0%，不代表没有 GPU 工作。
 隐藏后仍保留纹理与窗口资源。以上只供后续同环境对比，不是性能承诺，未覆盖长期运行、连续动画或锁屏恢复。
+
+### M2 眨眼与静态对照
+
+Windows 11 x64（10.0.26300），Ryzen 7 7745HX，144 DPI，Release，GPUI 0.2.2，窗口 288 × 288 物理像素。
+内置芽芽共四张 384 × 384 PNG，待机间隔 3.1–5.6 秒，眨眼三帧、每帧 60 ms，不按固定刷新率重绘。
+可见后预热 6 秒，先采样待机眨眼，再右键隐藏并确认窗口不可见，等 0.5 秒后采样隐藏。另起同一版本进程，用 `--skin` 加载相同的待机和开心两张图、不声明眨眼，做静态对照。
+
+| 状态 | 时长 | 累计进程 CPU 时间 | 工作集 / 私有提交量（MiB） |
+| --- | ---: | ---: | ---: |
+| 静态对照 | 20.00 s | 281.2 ms | 55.46 / 50.03 |
+| 待机眨眼 | 20.00 s | 796.9 ms | 57.79 / 51.22 |
+| 眨眼版隐藏 | 20.00 s | 62.5 ms | 57.78 / 51.19 |
+
+CPU 和内存沿用 M1 的采样口径。各状态只测了一段，眨眼时 CPU 时间高于静态对照；隐藏减少 CPU 时间但不卸载图片。
+不能把差值全部归因于眨眼，更不能据此推算连续动画开销。尚未复测 GPU、长时间运行或实际锁屏恢复。

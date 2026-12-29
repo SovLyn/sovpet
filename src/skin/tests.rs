@@ -82,6 +82,52 @@ fn omitted_or_missing_happy_stays_none() {
     }
 }
 
+const BLINK: &str = "[animations.blink]
+frames = ['half.png', 'closed.png', 'half.png']
+frame_ms = 60
+repeat = false
+";
+
+#[test]
+fn blink_is_optional_but_uses_the_same_hit_area_when_present() {
+    let dir = package();
+    let root = dir.path();
+    fs::write(root.join("skin.toml"), format!("{MANIFEST}{BLINK}")).unwrap();
+    fs::write(
+        root.join("half.png"),
+        include_bytes!("../../assets/sprout-blink-1.png"),
+    )
+    .unwrap();
+    assert!(Skin::load(root).unwrap().blink.is_none());
+    let closed = root.join("closed.png");
+    fs::write(&closed, include_bytes!("../../assets/sprout-blink-2.png")).unwrap();
+    let skin = Skin::load(root).unwrap();
+    let blink = skin.blink.unwrap();
+    assert_eq!(blink.frame_time.as_millis(), 60);
+    assert!(blink.half != blink.closed && blink.half != skin.idle && blink.closed != skin.idle);
+    assert!(skin.happy.is_none());
+    fs::write(closed, include_bytes!("../../assets/snowcap/idle.png")).unwrap();
+    assert!(Skin::load(root).is_err());
+}
+
+#[test]
+fn rejects_unbounded_or_invalid_blinks_even_when_frames_are_missing() {
+    let dir = package();
+    for (from, to) in [
+        ("60", "39"),
+        ("60", "121"),
+        ("false", "true"),
+        ("'half.png', 'closed.png', 'half.png'", ""),
+        ("'closed.png'", "'../closed.png'"),
+        ("'half.png']", "'other.png']"),
+        ("'half.png']", "'half.png', 'extra.png']"),
+    ] {
+        let manifest = format!("{MANIFEST}{}", BLINK.replace(from, to));
+        fs::write(dir.path().join("skin.toml"), &manifest).unwrap();
+        assert!(Skin::load(dir.path()).is_err(), "{manifest}");
+    }
+}
+
 #[test]
 fn rejects_invalid_manifests() {
     let dir = package();

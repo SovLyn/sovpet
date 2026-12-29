@@ -38,7 +38,7 @@
 cargo run --locked
 ```
 
-小猫出现在工作区右下角，透明空白处可以点击下方窗口。
+小猫出现在工作区右下角，待机时偶尔眨眼，透明空白处可以点击下方窗口。隐藏或锁屏时暂停表情计时。
 
 | 操作 | 效果 |
 | --- | --- |
@@ -57,7 +57,7 @@ cargo run --locked
 cargo run --locked -- --skin assets/snowcap
 ```
 
-制作自己的皮肤时，按[角色资产表](assets/README.md)准备一张 384 × 384 的透明待机 PNG 和 [skin.toml](docs/skins.md)，开心图可选。
+制作自己的皮肤时，按[角色资产表](assets/README.md)准备一张 384 × 384 的透明待机 PNG 和 [skin.toml](docs/skins.md)，开心图和两张眨眼图可选。
 直接运行 `sovpet.exe --skin "D:\My Pets\my-pet"` 即可换肤，无需重新编译。不带参数启动即恢复芽芽。
 
 基础检查：
