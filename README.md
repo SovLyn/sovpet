@@ -51,6 +51,8 @@ cargo run --locked
 若找不到托盘图标，展开 Windows 通知区域的隐藏图标列表。
 当前运行时只使用内置图片，不联网、不截图、不保存个人数据。
 
+**想换形象？** 按[角色资产表](assets/README.md)准备待机、开心两张 384 × 384 透明 PNG，替换后重新编译。外部皮肤包尚未接入。
+
 基础检查：
 
 ```sh
@@ -86,7 +88,7 @@ cargo clippy --all-targets --locked -- -D warnings
 - [开发与分发检查](docs/development.md)
 - [隐私与数据生命周期](docs/privacy.md)
 - [皮肤资源包草案](docs/skins.md)
-- [美术资源约定](assets/README.md)
+- [角色资产表与换图验收清单](assets/README.md)
 
 ## 许可证
 

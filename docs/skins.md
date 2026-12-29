@@ -1,7 +1,8 @@
 # 皮肤资源包草案
 
-状态：设计草案；没有实现解析器，下面的示例不是可运行的现有格式。
-先验证 GPUI 窗口与图片显示，再冻结清单字段、缩放坐标和交互区域规则。
+**现在要换形象，请先看[角色资产表](../assets/README.md)。** 当前内置图 `sprout.png` 和 `sprout-happy.png` 分别对应 `idle` 和 `happy`，两张都要提供并重新编译。
+
+下文是外部皮肤包设计草案，尚未实现解析器。建议按资产 ID 给文件命名，避免把角色名写进行为逻辑。
 
 ## 皮肤只负责外观
 
@@ -34,13 +35,14 @@ idle = "images/idle.png"
 happy = "images/happy.png"
 
 [animations.blink]
-frames = ["images/blink-1.png", "images/blink-2.png"]
-frame_ms = 120
+# 半闭 → 闭眼 → 半闭；播放结束后回到待机，无需另画睁眼帧。
+frames = ["images/blink-1.png", "images/blink-2.png", "images/blink-1.png"]
+frame_ms = 60
 repeat = false
 ```
 
-预计要求一张默认透明 PNG；其他表情和动画可选。
-具体尺寸、锚点、交互区域和坐标单位仍待原型验证，不把缺失字段当作隐含默认契约。
+未来外部包计划只强制要求 `idle`，`happy` 和动画可选；这是与当前内置两图方案的区别。
+制作时可沿用资产表的 384 × 384 画板。其他尺寸、锚点和动态轮廓的支持范围仍待验证。
 
 ## 显示规则
 
