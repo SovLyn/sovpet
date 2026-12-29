@@ -27,9 +27,11 @@ include = [
 
 [target.'cfg(windows)'.dependencies]
 anyhow = "1"
+async-channel = "2.5"
 gpui = { version = "=0.2.2", default-features = false, features = ["windows-manifest"] }
 image = { version = "0.25", default-features = false, features = ["png"] }
 raw-window-handle = { version = "0.6", features = ["std"] }
+tray-icon = { version = "=0.29.0", default-features = false }
 windows = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_Graphics_Gdi",

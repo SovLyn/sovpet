@@ -4,7 +4,13 @@
 
 Windows 原型已在 `x86_64-pc-windows-msvc`、Rust / Cargo 1.95.0 下构建。
 使用 Rust 2024 edition、Visual Studio C++ 构建工具和 Windows SDK；运行需要支持 DirectX 11 的交互式桌面。
-GPUI 需要 SDK 的 `fxc.exe` 编译着色器，若未找到可设置 `GPUI_FXC_PATH` 指向该文件。检查还需 rustfmt 和 Clippy。
+检查还需 rustfmt 和 Clippy。GPUI 0.2.2 在 Release 构建时需要 SDK 的 `fxc.exe` 编译着色器。
+若工具不在 PATH 且 SDK 版本不是 GPUI 默认查找的 10.0.26100.0，可在当前 PowerShell 会话指定实际文件路径，例如：
+
+```powershell
+$env:GPUI_FXC_PATH = "${env:ProgramFiles(x86)}\Windows Kits\10\bin\10.0.22000.0\x64\fxc.exe"
+cargo run --release --locked
+```
 
 固定 `gpui = 0.2.2`：0.3.0 的 `gpui-macros` 调用 `trim_prefix`，在本机 Rust 1.95 上报 E0658。
 不要为此修改全局工具链或注册表缓存。升级 GPUI 时需重新验证窗口行为和构建要求。

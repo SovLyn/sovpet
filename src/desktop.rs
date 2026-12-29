@@ -9,9 +9,12 @@ use gpui::{
     TitlebarOptions, Window, WindowBackgroundAppearance, WindowBounds, WindowKind, WindowOptions,
     div, img, prelude::*, px, size,
 };
-use image::{Frame, ImageFormat};
+use image::{Frame, ImageFormat, RgbaImage};
 
-use crate::platform;
+use crate::platform::{
+    self,
+    tray::{Command, Tray},
+};
 
 const SIDE: i32 = 192;
 const SPROUT: &[u8] = include_bytes!("../assets/sprout.png");
@@ -36,6 +39,7 @@ struct Pet {
     happy: Arc<RenderImage>,
     press: Option<Press>,
     reaction: Option<Task<()>>,
+    tray: Tray,
 }
 
 impl Pet {
@@ -66,19 +70,25 @@ impl Pet {
     }
 }
 
-fn load_image(png: &[u8]) -> Result<Arc<RenderImage>> {
-    let mut pixels = image::load_from_memory_with_format(png, ImageFormat::Png)?.into_rgba8();
+fn decode(png: &[u8]) -> Result<RgbaImage> {
+    Ok(image::load_from_memory_with_format(png, ImageFormat::Png)?.into_rgba8())
+}
+
+fn render_image(mut pixels: RgbaImage) -> Arc<RenderImage> {
     // GPUI's RenderImage expects BGRA. Decode and convert once, never in render().
     for pixel in pixels.pixels_mut() {
         pixel.0.swap(0, 2);
     }
-    Ok(Arc::new(RenderImage::new([Frame::new(pixels)])))
+    Arc::new(RenderImage::new([Frame::new(pixels)]))
 }
 
 pub fn open(cx: &mut App) -> Result<()> {
+    let idle = decode(SPROUT)?;
+    let (tray, events) = Tray::install(&idle)?;
     let pet = Pet {
-        idle: load_image(SPROUT)?,
-        happy: load_image(HAPPY)?,
+        tray,
+        idle: render_image(idle),
+        happy: render_image(decode(HAPPY)?),
         press: None,
         reaction: None,
     };
@@ -130,6 +140,25 @@ pub fn open(cx: &mut App) -> Result<()> {
         if let Err(error) = platform::show_pet(handle.into(), cx, SIDE) {
             platform::report_error(&format!("Sovpet 显示失败：{error:#}"));
             let _ = cx.update(|cx| cx.quit());
+            return;
+        }
+        while let Ok(command) = events.recv().await {
+            if matches!(command, Command::Quit) {
+                let _ = handle.update(cx, |_, window, _| window.remove_window());
+                break;
+            }
+            if handle
+                .update(cx, |pet, _, _| {
+                    pet.press = None;
+                    pet.reaction = None;
+                })
+                .is_err()
+            {
+                break;
+            }
+            if let Err(error) = platform::change_visibility(handle.into(), cx, command) {
+                platform::report_error(&format!("Sovpet 显示切换失败：{error:#}"));
+            }
         }
     })
     .detach();
@@ -175,7 +204,10 @@ impl Render for Pet {
                 MouseButton::Left,
                 cx.listener(|pet, _, _, _| pet.press = None),
             )
-            .on_mouse_up(MouseButton::Right, |_, window, _| window.remove_window())
+            .on_mouse_up(
+                MouseButton::Right,
+                cx.listener(|pet, _, _, _| pet.tray.hide_pet()),
+            )
             .child(
                 img(image.clone())
                     .size_full()
@@ -205,8 +237,8 @@ mod tests {
 
     #[test]
     fn expressions_share_one_hit_region() {
-        let idle = load_image(SPROUT).unwrap();
-        let happy = load_image(HAPPY).unwrap();
+        let idle = render_image(decode(SPROUT).unwrap());
+        let happy = render_image(decode(HAPPY).unwrap());
         assert_eq!(idle.size(0), happy.size(0));
         let a = idle.as_bytes(0).unwrap();
         let b = happy.as_bytes(0).unwrap();
@@ -220,7 +252,7 @@ mod tests {
 
     #[test]
     fn embedded_pet_has_transparent_padding_and_an_opaque_center() {
-        let image = load_image(SPROUT).unwrap();
+        let image = render_image(decode(SPROUT).unwrap());
         let pixels = image.as_bytes(0).unwrap();
         let width = SIDE as usize * 2;
         assert_eq!(pixels.len(), width * width * 4);

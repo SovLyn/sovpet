@@ -1,0 +1,75 @@
+// SPDX-License-Identifier: LicenseRef-MITNC-1.1
+// Rights-Reserved: TDM reserved under EU 2019/790 Art. 4(3), subject to LICENSE
+
+use std::sync::Arc;
+
+use anyhow::Result;
+use async_channel::{Receiver, Sender};
+use image::{RgbaImage, imageops};
+use tray_icon::{
+    Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent,
+    menu::{Menu, MenuEvent, MenuItem},
+};
+
+pub enum Command {
+    Hide,
+    Toggle,
+    Quit,
+}
+
+pub struct Tray {
+    // Dropping the last icon handle removes it from the notification area.
+    _icon: TrayIcon,
+    commands: Sender<Command>,
+}
+
+impl Tray {
+    pub fn install(image: &RgbaImage) -> Result<(Self, Receiver<Command>)> {
+        let thumbnail = imageops::resize(image, 32, 32, imageops::FilterType::Triangle);
+        let icon = Icon::from_rgba(thumbnail.into_raw(), 32, 32)?;
+        let toggle = MenuItem::with_id("toggle", "显示 / 隐藏", true, None);
+        let quit = MenuItem::with_id("quit", "退出 Sovpet", true, None);
+        let menu = Menu::with_items(&[&toggle, &quit])?;
+        let icon = TrayIconBuilder::new()
+            .with_icon(icon)
+            .with_tooltip("Sovpet · 左键显示 / 隐藏，右键菜单")
+            .with_menu(Box::new(menu))
+            .with_menu_on_left_click(false)
+            .build()?;
+
+        // One tray for the lifetime of this process. Wake GPUI only on discrete
+        // user actions, never poll the tray or run another GUI event loop.
+        let (commands, events) = async_channel::unbounded();
+        let menu_sender = commands.clone();
+        MenuEvent::set_event_handler(Some(Arc::new(move |event| {
+            let command = match event.id.as_ref() {
+                "toggle" => Command::Toggle,
+                "quit" => Command::Quit,
+                _ => return,
+            };
+            let _ = menu_sender.try_send(command);
+        })));
+        let click_sender = commands.clone();
+        TrayIconEvent::set_event_handler(Some(move |event| {
+            if let TrayIconEvent::Click {
+                button: MouseButton::Left,
+                button_state: MouseButtonState::Up,
+                ..
+            } = event
+            {
+                let _ = click_sender.try_send(Command::Toggle);
+            }
+        }));
+        Ok((
+            Self {
+                _icon: icon,
+                commands,
+            },
+            events,
+        ))
+    }
+
+    pub fn hide_pet(&self) {
+        let _ = self.commands.try_send(Command::Hide);
+    }
+}

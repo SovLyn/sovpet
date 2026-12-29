@@ -4,6 +4,7 @@
 //! Native Windows behavior for the GPUI-owned desktop window.
 
 pub mod shape;
+pub mod tray;
 
 use anyhow::{Result, bail, ensure};
 use gpui::{AnyWindowHandle, App, AsyncApp, Pixels, Point, Window};
@@ -17,10 +18,10 @@ use windows::Win32::{
     UI::{
         HiDpi::GetDpiForWindow,
         WindowsAndMessaging::{
-            GWL_EXSTYLE, GWL_STYLE, GetWindowLongW, GetWindowRect, HWND_TOPMOST, SWP_FRAMECHANGED,
-            SWP_NOACTIVATE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
-            SetWindowLongW, SetWindowPos, WINDOW_LONG_PTR_INDEX, WS_EX_NOACTIVATE,
-            WS_EX_TOOLWINDOW, WS_POPUP,
+            GWL_EXSTYLE, GWL_STYLE, GetWindowLongW, GetWindowRect, HWND_TOPMOST, IsWindowVisible,
+            SWP_FRAMECHANGED, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER,
+            SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SetWindowLongW, SetWindowPos,
+            WINDOW_LONG_PTR_INDEX, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
         },
     },
 };
@@ -69,6 +70,46 @@ pub fn show_pet(handle: AnyWindowHandle, cx: &mut AsyncApp, logical_side: i32) -
             side,
             SWP_FRAMECHANGED | SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_SHOWWINDOW,
         )?;
+    }
+    Ok(())
+}
+
+pub fn change_visibility(
+    handle: AnyWindowHandle,
+    cx: &mut AsyncApp,
+    command: tray::Command,
+) -> Result<()> {
+    let hwnd = handle.update(cx, |_, window, _| hwnd(window))??;
+    let flags = SWP_NOACTIVATE | SWP_NOSIZE | SWP_NOOWNERZORDER;
+    if matches!(command, tray::Command::Toggle) && !unsafe { IsWindowVisible(hwnd) }.as_bool() {
+        // A monitor may have been disconnected while the pet was hidden.
+        let work = work_area(unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) })?;
+        let mut rect = RECT::default();
+        unsafe {
+            GetWindowRect(hwnd, &mut rect)?;
+            SetWindowPos(
+                hwnd,
+                Some(HWND_TOPMOST),
+                fit(rect.left, rect.right - rect.left, work.left, work.right),
+                fit(rect.top, rect.bottom - rect.top, work.top, work.bottom),
+                0,
+                0,
+                flags | SWP_SHOWWINDOW,
+            )?;
+        }
+        handle.update(cx, |_, window, _| window.refresh())?;
+    } else {
+        unsafe {
+            SetWindowPos(
+                hwnd,
+                None,
+                0,
+                0,
+                0,
+                0,
+                flags | SWP_NOZORDER | SWP_NOMOVE | SWP_HIDEWINDOW,
+            )?
+        };
     }
     Ok(())
 }
