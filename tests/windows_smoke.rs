@@ -3,6 +3,10 @@
 
 //! Explicitly opt in on an interactive Windows desktop. No screenshots, global
 //! input injection or cursor movement. Only send messages to our own child.
+//! Leave Shift released. GPUI reads Shift via GetKeyState(VK_SHIFT), not the
+//! mouse message flags. Manually verify Shift-click (including reuse and drag
+//! rejection), Esc/Cancel, hide/lock with chat open, no reopen on unlock, and
+//! opening chat from the tray context menu while the pet is hidden.
 #![cfg(windows)]
 
 use std::{
@@ -50,9 +54,9 @@ fn pid(hwnd: HWND) -> u32 {
 }
 
 impl PetProcess {
-    fn find(&self, class: PCWSTR) -> Option<HWND> {
+    fn find(&self, class: PCWSTR, title: PCWSTR) -> Option<HWND> {
         let mut previous = None;
-        while let Ok(hwnd) = unsafe { FindWindowExW(None, previous, class, PCWSTR::null()) } {
+        while let Ok(hwnd) = unsafe { FindWindowExW(None, previous, class, title) } {
             if pid(hwnd) == self.0.id() {
                 return Some(hwnd);
             }
@@ -64,6 +68,38 @@ impl PetProcess {
     fn post(&self, hwnd: HWND, message: u32, keys: usize, data: isize) {
         assert_eq!(pid(hwnd), self.0.id());
         unsafe { PostMessageW(Some(hwnd), message, WPARAM(keys), LPARAM(data)).unwrap() };
+    }
+
+    fn send(&self, hwnd: HWND, message: u32, keys: usize, data: isize) {
+        assert_eq!(pid(hwnd), self.0.id());
+        assert_ne!(
+            unsafe {
+                SendMessageTimeoutW(
+                    hwnd,
+                    message,
+                    WPARAM(keys),
+                    LPARAM(data),
+                    SMTO_ABORTIFHUNG,
+                    3000,
+                    None,
+                )
+            }
+            .0,
+            0,
+            "child did not process message {message:#x}"
+        );
+    }
+
+    fn assert_no_chat(&self, after: &str) {
+        for (title, label) in [
+            (w!("Sovpet · 聊一聊"), "composer"),
+            (w!("Sovpet · 回复"), "bubble"),
+        ] {
+            assert!(
+                self.find(w!("Zed::Window"), title).is_none(),
+                "unexpected {label} after {after}"
+            );
+        }
     }
 }
 
@@ -122,9 +158,12 @@ fn exercise_pet(snowcap: bool) {
     }
     let mut pet = PetProcess(command.spawn().unwrap());
     let window = wait_for("visible pet", || {
-        pet.find(w!("Zed::Window")).filter(|&h| visible(h))
+        pet.find(w!("Zed::Window"), w!("Sovpet"))
+            .filter(|&h| visible(h))
     });
-    let tray = wait_for("tray callback window", || pet.find(w!("tray_icon_app")));
+    let tray = wait_for("tray callback window", || {
+        pet.find(w!("tray_icon_app"), PCWSTR::null())
+    });
     let area = rect(window);
     let side = physical_side(unsafe { GetDpiForWindow(window) });
     assert_eq!(
@@ -157,6 +196,16 @@ fn exercise_pet(snowcap: bool) {
     assert_eq!(artwork_hit(340, 158), !snowcap, "tail, snowcap={snowcap}");
     assert_eq!(artwork_hit(295, 96), snowcap, "hat, snowcap={snowcap}");
     let at_center = coords(center, center);
+    pet.assert_no_chat("startup");
+    // Wait for the click handlers themselves, not merely for the messages to
+    // be queued. Check before hiding so hide cannot mask a spurious chat open.
+    pet.send(window, WM_MOUSEMOVE, 0, at_center);
+    pet.send(window, WM_LBUTTONDOWN, 1, at_center);
+    pet.send(window, WM_LBUTTONUP, 0, at_center);
+    pet.assert_no_chat("ordinary click");
+    assert_eq!(rect(window), area);
+    assert!(visible(window));
+
     pet.post(window, WM_MOUSEMOVE, 0, at_center);
     pet.post(window, WM_LBUTTONDOWN, 1, at_center);
     pet.post(window, WM_MOUSEMOVE, 1, coords(center - 24, center - 12));
@@ -164,13 +213,16 @@ fn exercise_pet(snowcap: bool) {
         let moved = rect(window);
         (moved.left == area.left - 24 && moved.top == area.top - 12).then_some(moved)
     });
-    pet.post(window, WM_LBUTTONUP, 0, at_center);
+    pet.send(window, WM_LBUTTONUP, 0, at_center);
+    pet.assert_no_chat("ordinary drag");
     pet.post(window, WM_RBUTTONDOWN, 2, at_center);
     pet.post(window, WM_RBUTTONUP, 0, at_center);
     wait_for("hidden pet", || (!visible(window)).then_some(()));
+    pet.assert_no_chat("hide without chat");
 
     pet.post(tray, TRAY_CALLBACK, 0, WM_LBUTTONUP as isize);
     wait_for("restored pet", || visible(window).then_some(()));
+    pet.assert_no_chat("tray restore without chat");
     assert_eq!(rect(window), moved);
     assert_ne!(unsafe { GetForegroundWindow() }, window);
     if !snowcap {
@@ -263,21 +315,7 @@ fn display_recovery(pet: &PetProcess, window: HWND, tray: HWND) {
             32
         };
         // WM_SETTINGCHANGE is synchronous-only, even with a null lParam.
-        assert_ne!(
-            unsafe {
-                SendMessageTimeoutW(
-                    window,
-                    message,
-                    WPARAM(param),
-                    LPARAM(0),
-                    SMTO_ABORTIFHUNG,
-                    3000,
-                    None,
-                )
-            }
-            .0,
-            0
-        );
+        pet.send(window, message, param, 0);
         wait_for("display work area + DPI + visibility", || {
             (visible(window) == visible_before && rect(window) == expected).then_some(())
         });

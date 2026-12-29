@@ -3,6 +3,7 @@
 
 //! Native Windows behavior for the GPUI-owned desktop window.
 
+pub mod chat;
 pub mod session;
 pub mod shape;
 pub mod tray;
@@ -29,7 +30,7 @@ use windows::Win32::{
 
 pub const PET_SIDE: i32 = 192;
 
-fn hwnd(window: &Window) -> Result<HWND> {
+pub(crate) fn hwnd(window: &Window) -> Result<HWND> {
     let RawWindowHandle::Win32(handle) = HasWindowHandle::window_handle(window)?.as_raw() else {
         bail!("expected a Win32 GPUI window");
     };
@@ -204,6 +205,7 @@ pub fn move_pet(
     grab: Point<Pixels>,
     pointer: Point<Pixels>,
     drop: bool,
+    pane: Option<chat::Pane>,
 ) -> Result<()> {
     let rect = window_rect(hwnd(window)?)?;
     let physical = |value: Pixels| (f32::from(value) * window.scale_factor()).round() as i32;
@@ -214,10 +216,16 @@ pub fn move_pet(
     // Run outside GPUI's input listener so synchronous resize callbacks can run.
     let handle = window.window_handle();
     cx.spawn(async move |cx| {
-        if let Ok(Ok(hwnd)) = handle.update(cx, |_, window, _| hwnd(window))
-            && let Err(error) = drag_to(hwnd, cursor, grab, drop)
-        {
+        let Ok(Ok(hwnd)) = handle.update(cx, |_, window, _| hwnd(window)) else {
+            return;
+        };
+        if let Err(error) = drag_to(hwnd, cursor, grab, drop) {
             eprintln!("Could not position Sovpet: {error:#}");
+        } else if drop
+            && let Some(pane) = pane
+            && let Err(error) = pane.follow(handle, cx)
+        {
+            eprintln!("Sovpet 文字窗口定位失败：{error:#}");
         }
     })
     .detach();

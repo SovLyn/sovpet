@@ -14,6 +14,7 @@ use tray_icon::{
 pub enum Command {
     Hide,
     Toggle,
+    Chat { restore: bool },
     Quit,
 }
 
@@ -27,9 +28,10 @@ impl Tray {
     pub fn install(image: &RgbaImage) -> Result<(Self, Receiver<Command>)> {
         let thumbnail = imageops::resize(image, 32, 32, imageops::FilterType::Triangle);
         let icon = Icon::from_rgba(thumbnail.into_raw(), 32, 32)?;
+        let chat = MenuItem::with_id("chat", "聊一聊", true, None);
         let toggle = MenuItem::with_id("toggle", "显示 / 隐藏", true, None);
         let quit = MenuItem::with_id("quit", "退出 Sovpet", true, None);
-        let menu = Menu::with_items(&[&toggle, &quit])?;
+        let menu = Menu::with_items(&[&chat, &toggle, &quit])?;
         let icon = TrayIconBuilder::new()
             .with_icon(icon)
             .with_tooltip("Sovpet · 左键显示 / 隐藏，右键菜单")
@@ -43,6 +45,7 @@ impl Tray {
         let menu_sender = commands.clone();
         MenuEvent::set_event_handler(Some(Arc::new(move |event| {
             let command = match event.id.as_ref() {
+                "chat" => Command::Chat { restore: true },
                 "toggle" => Command::Toggle,
                 "quit" => Command::Quit,
                 _ => return,
@@ -67,6 +70,10 @@ impl Tray {
             },
             events,
         ))
+    }
+
+    pub fn open_chat(&self) {
+        let _ = self.commands.try_send(Command::Chat { restore: false });
     }
 
     pub fn hide_pet(&self) {

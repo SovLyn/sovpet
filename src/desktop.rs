@@ -2,6 +2,8 @@
 // Rights-Reserved: TDM reserved under EU 2019/790 Art. 4(3), subject to LICENSE
 
 mod breath;
+mod chat;
+mod chat_input;
 #[cfg(test)]
 mod manual_lock;
 mod motion;
@@ -12,8 +14,8 @@ use anyhow::Result;
 use breath::Breath;
 use gpui::{
     App, Context, MouseButton, MouseMoveEvent, Pixels, Point, RenderImage, Task, Timer,
-    TitlebarOptions, Window, WindowBackgroundAppearance, WindowBounds, WindowKind, WindowOptions,
-    canvas, div, img, prelude::*, px, size,
+    TitlebarOptions, Window, WindowBackgroundAppearance, WindowBounds, WindowHandle, WindowKind,
+    WindowOptions, canvas, div, img, prelude::*, px, size,
 };
 use image::{Frame, RgbaImage};
 use motion::{Motion, Pose};
@@ -29,6 +31,13 @@ use crate::{
 struct Press {
     grab: Point<Pixels>,
     dragged: bool,
+    shift: bool,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Click {
+    Pet,
+    Chat,
 }
 
 impl Press {
@@ -37,6 +46,10 @@ impl Press {
         let delta = position - self.grab;
         self.dragged |= f32::from(delta.x).hypot(f32::from(delta.y)) >= 4.0;
         self.dragged
+    }
+
+    fn click(mut self, position: Point<Pixels>) -> Option<Click> {
+        (!self.motion(position)).then_some(if self.shift { Click::Chat } else { Click::Pet })
     }
 }
 
@@ -49,6 +62,7 @@ struct Pet {
     press: Option<Press>,
     motion: Motion,
     timer: Option<Task<()>>,
+    pane: Option<platform::chat::Pane>,
     tray: Tray,
 }
 
@@ -64,7 +78,8 @@ impl Pet {
         if !press.motion(event.position) {
             return;
         }
-        if let Err(error) = platform::move_pet(window, cx, press.grab, event.position, false) {
+        if let Err(error) = platform::move_pet(window, cx, press.grab, event.position, false, None)
+        {
             self.end_press(None, cx);
             eprintln!("Could not move Sovpet: {error:#}");
         } else if self.motion.pose != Pose::Dragging {
@@ -80,7 +95,8 @@ impl Pet {
     ) {
         if let Some(press) = &self.press
             && press.dragged
-            && let Err(error) = platform::move_pet(window, cx, press.grab, event.position, true)
+            && let Err(error) =
+                platform::move_pet(window, cx, press.grab, event.position, true, self.pane)
         {
             eprintln!("Could not drop Sovpet: {error:#}");
         }
@@ -88,18 +104,27 @@ impl Pet {
     }
 
     fn end_press(&mut self, release: Option<Point<Pixels>>, cx: &mut Context<Self>) {
-        let Some(mut press) = self.press.take() else {
+        let Some(press) = self.press.take() else {
             return;
         };
         if self.motion.pose == Pose::Dragging {
             // A completed drop blinks once. Cancellation just resets the pose.
             let blink = release.is_some() && self.blink.is_some();
             self.set_pose(if blink { Pose::Closing } else { Pose::Idle }, cx);
-        } else if let Some(position) = release
-            && !press.motion(position)
-            && self.happy.is_some()
-        {
-            self.set_pose(Pose::Happy, cx);
+        } else {
+            match release.and_then(|position| press.click(position)) {
+                Some(Click::Chat) => self.tray.open_chat(),
+                Some(Click::Pet) if self.happy.is_some() => self.set_pose(Pose::Happy, cx),
+                _ => {}
+            }
+        }
+    }
+
+    fn dismiss_chat(&mut self, cx: &mut App) {
+        if let Some(pane) = self.pane.take() {
+            let _ = pane
+                .window
+                .update(cx, |_, window, _| window.remove_window());
         }
     }
 
@@ -115,21 +140,28 @@ impl Pet {
                             pet.motion.unlocked = unlocked;
                             pet.reset_motion(cx);
                         }
+                        if !unlocked {
+                            pet.dismiss_chat(cx);
+                        }
                         None
                     }
                     // The active drag owns the anchor and may straddle the seam.
                     Event::DpiChanged if pet.press.as_ref().is_some_and(|p| p.dragged) => None,
                     Event::DpiChanged | Event::DisplayChanged => {
                         pet.end_press(None, cx);
-                        Some(pet.motion.visible)
+                        Some((pet.motion.visible, pet.pane))
                     }
                 }) else {
                     break;
                 };
-                if let Some(visible) = recover
-                    && let Err(error) = platform::sync_display(handle, cx, visible)
-                {
-                    eprintln!("Sovpet 工作区恢复失败：{error:#}");
+                if let Some((visible, pane)) = recover {
+                    if let Err(error) = platform::sync_display(handle, cx, visible) {
+                        eprintln!("Sovpet 工作区恢复失败：{error:#}");
+                    } else if let Some(pane) = pane
+                        && let Err(error) = pane.follow(handle, cx)
+                    {
+                        eprintln!("Sovpet 文字窗口定位失败：{error:#}");
+                    }
                 }
             }
         })
@@ -167,6 +199,7 @@ fn render_image(mut pixels: RgbaImage) -> Arc<RenderImage> {
 }
 
 pub fn open(cx: &mut App, skin: Skin) -> Result<()> {
+    chat_input::bind_keys(cx);
     let (tray, events) = Tray::install(&skin.idle)?;
     let pet = Pet {
         tray,
@@ -182,6 +215,7 @@ pub fn open(cx: &mut App, skin: Skin) -> Result<()> {
         press: None,
         motion: Motion::default(),
         timer: None,
+        pane: None,
     };
     let side = px(SIDE as f32);
     let options = WindowOptions {
@@ -199,12 +233,6 @@ pub fn open(cx: &mut App, skin: Skin) -> Result<()> {
         show: false,
         ..Default::default()
     };
-    cx.on_window_closed(|cx| {
-        if cx.windows().is_empty() {
-            cx.quit();
-        }
-    })
-    .detach();
     let handle = cx.open_window(options, |window, cx| {
         cx.new(|cx: &mut Context<Pet>| {
             if let Err(error) = Pet::watch_desktop(window, cx) {
@@ -228,6 +256,23 @@ pub fn open(cx: &mut App, skin: Skin) -> Result<()> {
             pet
         })
     })?;
+    cx.on_window_closed(move |cx| {
+        // GPUI calls this synchronously; hiding or locking may still hold Pet
+        // on the update stack when its subordinate window closes.
+        cx.defer(move |cx| {
+            let windows = cx.windows();
+            if !windows.contains(&handle.into()) {
+                cx.quit();
+            } else {
+                let _ = handle.update(cx, |pet, _, _| {
+                    if pet.pane.is_some_and(|pane| !windows.contains(&pane.window)) {
+                        pet.pane = None;
+                    }
+                });
+            }
+        });
+    })
+    .detach();
     // SetWindowPos delivers WM_SIZE synchronously. Run it outside the GPUI window
     // update so its resize callback can update the viewport and draw the first frame.
     cx.spawn(async move |cx| {
@@ -243,37 +288,57 @@ pub fn open(cx: &mut App, skin: Skin) -> Result<()> {
         while let Ok(command) = events.recv().await {
             // The tray reflects the user's intent, not a native show flag that
             // Windows or the framework may change while replacing a display.
-            let visible = match command {
+            let Ok((visible, unlocked)) =
+                handle.read_with(cx, |pet, _| (pet.motion.visible, pet.motion.unlocked))
+            else {
+                break;
+            };
+            let show = match command {
                 Command::Quit => {
-                    let _ = handle.update(cx, |_, window, _| window.remove_window());
+                    let _ = handle.update(cx, |pet, window, cx| {
+                        pet.dismiss_chat(cx);
+                        window.remove_window();
+                    });
                     break;
                 }
                 Command::Hide => false,
-                Command::Toggle => {
-                    let Ok(previous) = handle.read_with(cx, |pet, _| pet.motion.visible) else {
-                        break;
-                    };
-                    !previous
+                Command::Toggle => !visible,
+                Command::Chat { restore } => {
+                    if !unlocked || (!visible && !restore) {
+                        continue;
+                    }
+                    if !visible && let Err(error) = set_pet_visible(handle, cx, true) {
+                        eprintln!("Sovpet 无法恢复角色：{error:#}");
+                        continue;
+                    }
+                    if let Err(error) = chat::open(handle, cx) {
+                        eprintln!("Sovpet 输入窗打开失败：{error:#}");
+                    }
+                    continue;
                 }
             };
-            match platform::set_visible(handle.into(), cx, visible) {
-                Ok(()) => {
-                    if handle
-                        .update(cx, |pet, _, cx| {
-                            pet.motion.visible = visible;
-                            pet.reset_motion(cx);
-                        })
-                        .is_err()
-                    {
-                        break;
-                    }
-                }
-                Err(error) => platform::report_error(&format!("Sovpet 显示切换失败：{error:#}")),
+            if let Err(error) = set_pet_visible(handle, cx, show) {
+                platform::report_error(&format!("Sovpet 显示切换失败：{error:#}"));
             }
         }
     })
     .detach();
     Ok(())
+}
+
+fn set_pet_visible(
+    handle: WindowHandle<Pet>,
+    cx: &mut gpui::AsyncApp,
+    visible: bool,
+) -> Result<()> {
+    platform::set_visible(handle.into(), cx, visible)?;
+    handle.update(cx, |pet, _, cx| {
+        pet.motion.visible = visible;
+        if !visible {
+            pet.dismiss_chat(cx);
+        }
+        pet.reset_motion(cx);
+    })
 }
 
 impl Render for Pet {
@@ -321,6 +386,7 @@ impl Render for Pet {
                     pet.press = Some(Press {
                         grab: event.position,
                         dragged: false,
+                        shift: event.modifiers.shift,
                     });
                 }),
             )
@@ -352,15 +418,24 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_drag_never_becomes_a_click_when_the_pet_catches_up() {
+    fn a_shift_click_opens_chat_without_changing_the_drag_threshold() {
         let grab = gpui::point(px(50.), px(60.));
-        let mut press = Press {
-            grab,
-            dragged: false,
-        };
-        assert!(!press.motion(gpui::point(px(51.), px(58.))));
-        assert!(press.motion(gpui::point(px(50.), px(56.))));
-        assert!(press.motion(grab));
+        for (shift, expected) in [(false, Click::Pet), (true, Click::Chat)] {
+            let press = || Press {
+                grab,
+                dragged: false,
+                shift,
+            };
+            assert_eq!(press().click(gpui::point(px(51.), px(58.))), Some(expected));
+            assert_eq!(press().click(gpui::point(px(50.), px(56.))), None);
+            let mut dragged = press();
+            assert!(dragged.motion(gpui::point(px(50.), px(56.))));
+            assert_eq!(
+                dragged.click(grab),
+                None,
+                "still a drag after returning to the grab point"
+            );
+        }
     }
 
     #[test]
