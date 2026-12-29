@@ -116,6 +116,9 @@ fn exercise_pet(snowcap: bool) {
     let mut command = Command::new(env!("CARGO_BIN_EXE_sovpet"));
     if snowcap {
         command.args(["--skin", "assets/snowcap"]);
+    } else {
+        // Local installations may have a private default next to the executable.
+        command.arg("--builtin");
     }
     let mut pet = PetProcess(command.spawn().unwrap());
     let window = wait_for("visible pet", || {

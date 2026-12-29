@@ -37,7 +37,7 @@ cargo test --locked --bin sovpet blink_then_hide -- --ignored
 cargo test --release --locked --test windows_smoke -- --ignored
 ```
 
-测试依次启动内置芽芽和 `--skin assets/snowcap` 的团雪，按子进程 ID 查找窗口，检查 DPI 对应的尺寸、窗口样式、前台状态、中心／四角命中。
+测试依次用 `--builtin` 启动内置芽芽、用 `--skin assets/snowcap` 启动团雪，按子进程 ID 查找窗口，检查 DPI 对应的尺寸、窗口样式、前台状态、中心／四角命中。两种方式都会绕过开发机的默认皮肤，不覆盖无参数启动。验证[本机默认皮肤](skins.md#本机默认皮肤)时另用 `cargo run --locked`，并与 `cargo run --locked -- --builtin` 对照。
 另检查原画坐标 `(340, 158)`（猫尾）和 `(295, 96)`（企鹅帽），两套皮肤在这两个点的命中结果应刚好相反。换示例图时同步核实测试取点。
 只向本次启动的窗口投递鼠标消息和托盘回调，验证拖动、右键隐藏、原位恢复与 `WM_CLOSE` 退出；
 不移动真实鼠标、不截屏。若起始屏左右有相邻且公共高度足够的工作区，芽芽还会在两屏间按 25 步慢拖和单步快拖分别往返，检查每步窗口中心及松手后的 DPI、边长。其他布局跳过这一分支，可加 `--nocapture` 查看提示。测试期间请勿操作鼠标；其他置顶窗口遮住小猫也可能影响命中测试。升级 GPUI 或 `tray-icon` 时需复核窗口类名与回调消息号。

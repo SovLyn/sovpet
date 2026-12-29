@@ -11,13 +11,25 @@ mod platform;
 mod skin;
 
 #[cfg(windows)]
+fn default_skin(exe: &std::path::Path) -> anyhow::Result<skin::Skin> {
+    // Only look beside the executable, never in an arbitrary working directory.
+    let dir = exe.with_file_name("default-skin");
+    if dir.join("skin.toml").try_exists()? {
+        skin::Skin::load(&dir)
+    } else {
+        skin::Skin::embedded()
+    }
+}
+
+#[cfg(windows)]
 fn start_skin(mut args: impl Iterator<Item = std::ffi::OsString>) -> anyhow::Result<skin::Skin> {
     match (args.next(), args.next(), args.next()) {
-        (None, None, None) => skin::Skin::embedded(),
+        (None, None, None) => default_skin(&std::env::current_exe()?),
+        (Some(flag), None, None) if flag == "--builtin" => skin::Skin::embedded(),
         (Some(flag), Some(dir), None) if flag == "--skin" && !dir.is_empty() => {
             skin::Skin::load(std::path::Path::new(&dir))
         }
-        _ => anyhow::bail!("用法：sovpet.exe [--skin <皮肤目录>]"),
+        _ => anyhow::bail!("用法：sovpet.exe [--builtin | --skin <皮肤目录>]"),
     }
 }
 
@@ -41,11 +53,39 @@ fn main() -> std::process::ExitCode {
 
 #[cfg(all(test, windows))]
 #[test]
+fn portable_default_uses_the_same_validation_as_explicit_skins() {
+    let temp = tempfile::tempdir().unwrap();
+    let exe = temp.path().join("sovpet.exe");
+    let dir = temp.path().join("default-skin");
+    assert_eq!(
+        default_skin(&exe).unwrap().idle,
+        skin::Skin::embedded().unwrap().idle
+    );
+    std::fs::create_dir(&dir).unwrap();
+    std::fs::write(
+        dir.join("skin.toml"),
+        include_bytes!("../assets/snowcap/skin.toml"),
+    )
+    .unwrap();
+    assert!(default_skin(&exe).is_err());
+    std::fs::write(
+        dir.join("idle.png"),
+        include_bytes!("../assets/snowcap/idle.png"),
+    )
+    .unwrap();
+    let local = default_skin(&exe).unwrap();
+    assert!(local.happy.is_none());
+    assert_eq!(local.idle, skin::Skin::load(&dir).unwrap().idle);
+}
+
+#[cfg(all(test, windows))]
+#[test]
 fn invalid_arguments_do_not_silently_launch_the_default_pet() {
     for args in [
         &["--skin"][..],
         &["--skin", ""],
         &["--skin", "one", "two"],
+        &["--builtin", "--skin", "one"],
         &["--unknown"],
     ] {
         assert!(start_skin(args.iter().map(std::ffi::OsString::from)).is_err());
