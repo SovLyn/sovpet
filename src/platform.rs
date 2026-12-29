@@ -4,7 +4,7 @@
 //! Native Windows behavior for the GPUI-owned desktop window.
 
 use anyhow::{Result, bail, ensure};
-use gpui::Window;
+use gpui::{AnyWindowHandle, AsyncApp, Window};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use windows::Win32::{
     Foundation::{GetLastError, HWND, SetLastError, WIN32_ERROR},
@@ -37,8 +37,8 @@ fn set_style(hwnd: HWND, index: WINDOW_LONG_PTR_INDEX, style: u32) -> Result<()>
     Ok(())
 }
 
-pub fn show_pet(window: &Window, logical_side: i32) -> Result<()> {
-    let hwnd = hwnd(window)?;
+pub fn show_pet(handle: AnyWindowHandle, cx: &mut AsyncApp, logical_side: i32) -> Result<()> {
+    let hwnd = handle.update(cx, |_, window, _| hwnd(window))??;
     // The window belongs to GPUI on this thread. Preserve its composition flags.
     let extended = unsafe { GetWindowLongW(hwnd, GWL_EXSTYLE) } as u32;
     set_style(hwnd, GWL_STYLE, WS_POPUP.0)?;

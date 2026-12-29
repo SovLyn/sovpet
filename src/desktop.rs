@@ -55,11 +55,25 @@ pub fn open(cx: &mut App) -> Result<()> {
     })
     .detach();
     let handle = cx.open_window(options, |_, cx| cx.new(|_| pet))?;
-    handle.update(cx, |_, window, _| platform::show_pet(window, SIDE))?
+    // SetWindowPos delivers WM_SIZE synchronously. Run it outside the GPUI window
+    // update so its resize callback can update the viewport and draw the first frame.
+    cx.spawn(async move |cx| {
+        if let Err(error) = platform::show_pet(handle.into(), cx, SIDE) {
+            platform::report_error(&format!("Sovpet 显示失败：{error:#}"));
+            let _ = cx.update(|cx| cx.quit());
+        }
+    })
+    .detach();
+    Ok(())
 }
 
 impl Render for Pet {
-    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        // A hidden Win32 window initially reports CW_USEDEFAULT instead of a size.
+        let viewport = window.viewport_size();
+        if viewport.width <= px(0.) || viewport.height <= px(0.) {
+            return div();
+        }
         div()
             .size_full()
             .on_mouse_up(MouseButton::Right, |_, window, _| window.remove_window())
