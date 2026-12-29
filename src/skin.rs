@@ -32,6 +32,7 @@ struct Manifest {
 struct Expressions {
     idle: String,
     happy: Option<String>,
+    drag: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -59,6 +60,7 @@ pub struct Blink<T> {
 pub struct Skin {
     pub idle: RgbaImage,
     pub happy: Option<RgbaImage>,
+    pub drag: Option<RgbaImage>,
     pub blink: Option<Blink<RgbaImage>>,
 }
 
@@ -66,6 +68,7 @@ impl Skin {
     pub fn embedded() -> Result<Self> {
         let idle = decode(include_bytes!("../assets/sprout.png"))?;
         let happy = decode(include_bytes!("../assets/sprout-happy.png"))?;
+        let drag = decode(include_bytes!("../assets/sprout-drag.png"))?;
         let blink = Blink {
             half: decode(include_bytes!("../assets/sprout-blink-1.png"))?,
             closed: decode(include_bytes!("../assets/sprout-blink-2.png"))?,
@@ -73,11 +76,13 @@ impl Skin {
         };
         validate_idle(&idle)?;
         validate_frame(&idle, &happy).context("happy")?;
+        validate_frame(&idle, &drag).context("drag")?;
         validate_frame(&idle, &blink.half).context("blink-1")?;
         validate_frame(&idle, &blink.closed).context("blink-2")?;
         Ok(Self {
             idle,
             happy: Some(happy),
+            drag: Some(drag),
             blink: Some(blink),
         })
     }
@@ -106,10 +111,12 @@ impl Skin {
             }
             Ok(frame)
         };
-        let happy = match manifest.expressions.happy {
-            Some(path) => expression(&path).context("无法加载 happy")?,
-            None => None,
+        let optional = |path: Option<String>| match path {
+            Some(path) => expression(&path),
+            None => Ok(None),
         };
+        let happy = optional(manifest.expressions.happy).context("无法加载 happy")?;
+        let drag = optional(manifest.expressions.drag).context("无法加载 drag")?;
         let blink = if let Some(spec) = manifest.animations.and_then(|a| a.blink) {
             let [down, closed, up] = spec.frames.as_slice() else {
                 anyhow::bail!("blink 必须恰好指定三帧");
@@ -133,7 +140,12 @@ impl Skin {
         } else {
             None
         };
-        Ok(Self { idle, happy, blink })
+        Ok(Self {
+            idle,
+            happy,
+            drag,
+            blink,
+        })
     }
 }
 

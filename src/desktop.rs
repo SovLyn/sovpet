@@ -41,6 +41,7 @@ impl Press {
 struct Pet {
     idle: Arc<RenderImage>,
     happy: Option<Arc<RenderImage>>,
+    drag: Option<Arc<RenderImage>>,
     blink: Option<Blink<Arc<RenderImage>>>,
     press: Option<Press>,
     motion: Motion,
@@ -51,15 +52,33 @@ struct Pet {
 impl Pet {
     fn mouse_move(&mut self, event: &MouseMoveEvent, window: &mut Window, cx: &mut Context<Self>) {
         if event.pressed_button != Some(MouseButton::Left) {
-            self.press = None;
+            self.end_press(None, cx);
             return;
         }
-        if let Some(press) = &mut self.press
-            && let Some(delta) = press.motion(event.position)
-            && let Err(error) = platform::move_pet(window, cx, delta, event.position)
-        {
-            self.press = None;
+        let Some(delta) = self.press.as_mut().and_then(|p| p.motion(event.position)) else {
+            return;
+        };
+        if let Err(error) = platform::move_pet(window, cx, delta, event.position) {
+            self.end_press(None, cx);
             eprintln!("Could not move Sovpet: {error:#}");
+        } else if self.motion.pose != Pose::Dragging {
+            self.set_pose(Pose::Dragging, cx);
+        }
+    }
+
+    fn end_press(&mut self, release: Option<Point<Pixels>>, cx: &mut Context<Self>) {
+        let Some(mut press) = self.press.take() else {
+            return;
+        };
+        if self.motion.pose == Pose::Dragging {
+            // A completed drop blinks once. Cancellation just resets the pose.
+            let blink = release.is_some() && self.blink.is_some();
+            self.set_pose(if blink { Pose::Closing } else { Pose::Idle }, cx);
+        } else if let Some(position) = release
+            && press.motion(position).is_none()
+            && self.happy.is_some()
+        {
+            self.set_pose(Pose::Happy, cx);
         }
     }
 
@@ -116,6 +135,7 @@ pub fn open(cx: &mut App, skin: Skin) -> Result<()> {
         tray,
         idle: render_image(skin.idle),
         happy: skin.happy.map(render_image),
+        drag: skin.drag.map(render_image),
         blink: skin.blink.map(|blink| Blink {
             half: render_image(blink.half),
             closed: render_image(blink.closed),
@@ -218,6 +238,7 @@ impl Render for Pet {
             Pose::Closing | Pose::Opening => self.blink.as_ref().map(|b| &b.half),
             Pose::Closed => self.blink.as_ref().map(|b| &b.closed),
             Pose::Happy => self.happy.as_ref(),
+            Pose::Dragging => self.drag.as_ref(),
             Pose::Idle => None,
         }
         .unwrap_or(&self.idle);
@@ -226,7 +247,8 @@ impl Render for Pet {
             .cursor_pointer()
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(|pet, event: &gpui::MouseDownEvent, _, _| {
+                cx.listener(|pet, event: &gpui::MouseDownEvent, _, cx| {
+                    pet.end_press(None, cx);
                     pet.press = Some(Press {
                         grab: event.position,
                         dragged: false,
@@ -237,17 +259,12 @@ impl Render for Pet {
             .on_mouse_up(
                 MouseButton::Left,
                 cx.listener(|pet, event: &gpui::MouseUpEvent, _, cx| {
-                    if let Some(mut press) = pet.press.take()
-                        && press.motion(event.position).is_none()
-                        && pet.happy.is_some()
-                    {
-                        pet.set_pose(Pose::Happy, cx);
-                    }
+                    pet.end_press(Some(event.position), cx);
                 }),
             )
             .on_mouse_up_out(
                 MouseButton::Left,
-                cx.listener(|pet, _, _, _| pet.press = None),
+                cx.listener(|pet, _, _, cx| pet.end_press(None, cx)),
             )
             .on_mouse_up(
                 MouseButton::Right,

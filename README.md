@@ -43,7 +43,7 @@ cargo run --locked
 | 操作 | 效果 |
 | --- | --- |
 | 左键轻点角色 | 若有 `happy` 图，显示约 0.9 秒后恢复；否则保持待机 |
-| 按住左键拖动 | 移动小猫，位置限制在屏幕工作区内 |
+| 按住左键拖动 | 在工作区内移动。芽芽被提起时睁大眼，松开时眨眼 |
 | 右键单击小猫 | 隐藏到托盘 |
 | 左键单击托盘中的小猫 | 显示 / 隐藏，恢复时保留原位置 |
 | 右键单击托盘图标 | 打开菜单，可选择「退出 Sovpet」 |
@@ -57,7 +57,7 @@ cargo run --locked
 cargo run --locked -- --skin assets/snowcap
 ```
 
-制作自己的皮肤时，按[角色资产表](assets/README.md)准备一张 384 × 384 的透明待机 PNG 和 [skin.toml](docs/skins.md)，开心图和两张眨眼图可选。
+制作自己的皮肤时，按[角色资产表](assets/README.md)准备一张 384 × 384 的透明待机 PNG 和 [skin.toml](docs/skins.md)，开心图、拖动图和两张眨眼图可选。
 直接运行 `sovpet.exe --skin "D:\My Pets\my-pet"` 即可换肤，无需重新编译。不带参数启动即恢复芽芽。
 
 基础检查：

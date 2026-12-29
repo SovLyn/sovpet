@@ -82,6 +82,25 @@ fn omitted_or_missing_happy_stays_none() {
     }
 }
 
+#[test]
+fn drag_is_optional_and_must_not_change_the_hit_area() {
+    let dir = package();
+    let root = dir.path();
+    assert!(Skin::load(root).unwrap().drag.is_none());
+    fs::write(
+        root.join("skin.toml"),
+        format!("{MANIFEST}drag = 'drag.png'\n"),
+    )
+    .unwrap();
+    assert!(Skin::load(root).unwrap().drag.is_none());
+    let file = root.join("drag.png");
+    fs::write(&file, include_bytes!("../../assets/sprout-drag.png")).unwrap();
+    let skin = Skin::load(root).unwrap();
+    assert!(skin.drag.unwrap() != skin.idle);
+    fs::write(&file, include_bytes!("../../assets/snowcap/idle.png")).unwrap();
+    assert!(Skin::load(root).is_err());
+}
+
 const BLINK: &str = "[animations.blink]
 frames = ['half.png', 'closed.png', 'half.png']
 frame_ms = 60

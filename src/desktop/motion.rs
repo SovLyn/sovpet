@@ -11,6 +11,7 @@ pub(super) enum Pose {
     Closed,
     Opening,
     Happy,
+    Dragging,
 }
 
 #[derive(Default)]
@@ -33,6 +34,7 @@ impl Motion {
         }
         self.pose = pose;
         Some(match pose {
+            Pose::Dragging => return None,
             Pose::Happy => (Duration::from_millis(900), Pose::Idle),
             Pose::Idle => {
                 blink?;
@@ -85,6 +87,15 @@ mod tests {
             Some((Duration::from_millis(900), Pose::Idle))
         );
         assert_eq!(motion.pose, Pose::Happy);
+    }
+
+    #[test]
+    fn dragging_supersedes_feedback_and_never_arms_a_timer() {
+        let mut motion = awake();
+        motion.enter(Pose::Happy, Some(STEP));
+        assert!(motion.enter(Pose::Dragging, Some(STEP)).is_none());
+        assert_eq!(motion.pose, Pose::Dragging);
+        assert!(motion.enter(Pose::Idle, Some(STEP)).is_some());
     }
 
     #[test]
