@@ -170,6 +170,30 @@ fn exercise_pet(snowcap: bool) {
     assert_eq!(rect(window), moved);
     assert_ne!(unsafe { GetForegroundWindow() }, window);
     if !snowcap {
+        // Simulate stale native bounds and a show flag that disagrees with the
+        // tray. The first click must still restore, at the design size.
+        pet.post(tray, TRAY_CALLBACK, 0, WM_LBUTTONUP as isize);
+        wait_for("tray hidden", || (!visible(window)).then_some(()));
+        assert_eq!(pid(window), pet.0.id());
+        unsafe {
+            SetWindowPos(
+                window,
+                None,
+                0,
+                0,
+                128,
+                128,
+                SWP_NOMOVE | SWP_NOACTIVATE | SWP_NOZORDER | SWP_SHOWWINDOW,
+            )
+            .unwrap();
+        }
+        assert!(visible(window));
+        assert_eq!(rect(window).right - moved.left, 128);
+        pet.post(tray, TRAY_CALLBACK, 0, WM_LBUTTONUP as isize);
+        wait_for("single-click size recovery", || {
+            (visible(window) && rect(window) == moved).then_some(())
+        });
+        assert_ne!(unsafe { GetForegroundWindow() }, window);
         drag_across_seam(&pet, window);
     }
     pet.post(window, WM_CLOSE, 0, 0);

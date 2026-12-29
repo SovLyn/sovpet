@@ -226,12 +226,23 @@ pub fn open(cx: &mut App, skin: Skin) -> Result<()> {
             pet.reset_motion(cx);
         });
         while let Ok(command) = events.recv().await {
-            if matches!(command, Command::Quit) {
-                let _ = handle.update(cx, |_, window, _| window.remove_window());
-                break;
-            }
-            match platform::change_visibility(handle.into(), cx, command) {
-                Ok(visible) => {
+            // The tray reflects the user's intent, not a native show flag that
+            // Windows or the framework may change while replacing a display.
+            let visible = match command {
+                Command::Quit => {
+                    let _ = handle.update(cx, |_, window, _| window.remove_window());
+                    break;
+                }
+                Command::Hide => false,
+                Command::Toggle => {
+                    let Ok(previous) = handle.read_with(cx, |pet, _| pet.motion.visible) else {
+                        break;
+                    };
+                    !previous
+                }
+            };
+            match platform::set_visible(handle.into(), cx, visible) {
+                Ok(()) => {
                     if handle
                         .update(cx, |pet, _, cx| {
                             pet.motion.visible = visible;

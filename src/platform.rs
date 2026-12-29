@@ -19,10 +19,10 @@ use windows::Win32::{
     UI::{
         HiDpi::GetDpiForWindow,
         WindowsAndMessaging::{
-            GWL_EXSTYLE, GWL_STYLE, GetWindowLongW, GetWindowRect, HWND_TOPMOST, IsWindowVisible,
-            SWP_FRAMECHANGED, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER,
-            SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SetWindowLongW, SetWindowPos,
-            WINDOW_LONG_PTR_INDEX, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
+            GWL_EXSTYLE, GWL_STYLE, GetWindowLongW, GetWindowRect, HWND_TOPMOST, SWP_FRAMECHANGED,
+            SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE,
+            SWP_NOZORDER, SWP_SHOWWINDOW, SetWindowLongW, SetWindowPos, WINDOW_LONG_PTR_INDEX,
+            WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
         },
     },
 };
@@ -76,33 +76,17 @@ pub fn show_pet(handle: AnyWindowHandle, cx: &mut AsyncApp) -> Result<()> {
     Ok(())
 }
 
-pub fn change_visibility(
-    handle: AnyWindowHandle,
-    cx: &mut AsyncApp,
-    command: tray::Command,
-) -> Result<bool> {
+pub fn set_visible(handle: AnyWindowHandle, cx: &mut AsyncApp, visible: bool) -> Result<()> {
     let hwnd = handle.update(cx, |_, window, _| hwnd(window))??;
-    let flags = SWP_NOACTIVATE | SWP_NOSIZE | SWP_NOOWNERZORDER;
-    if matches!(command, tray::Command::Toggle) && !unsafe { IsWindowVisible(hwnd) }.as_bool() {
-        // A monitor may have been disconnected while the pet was hidden.
-        let work = work_area(unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) })?;
-        let mut rect = RECT::default();
-        unsafe {
-            GetWindowRect(hwnd, &mut rect)?;
-            SetWindowPos(
-                hwnd,
-                Some(HWND_TOPMOST),
-                fit(rect.left, rect.right - rect.left, work.left, work.right),
-                fit(rect.top, rect.bottom - rect.top, work.top, work.bottom),
-                0,
-                0,
-                flags | SWP_SHOWWINDOW,
-            )?;
-        }
-        handle.update(cx, |_, window, _| window.refresh())?;
-        Ok(true)
-    } else {
-        unsafe {
+    if visible {
+        // A hidden window can retain both the size and coordinates of a lost display.
+        recover_bounds(hwnd)?;
+    }
+    let flags = SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_NOOWNERZORDER;
+    unsafe {
+        if visible {
+            SetWindowPos(hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, flags | SWP_SHOWWINDOW)?;
+        } else {
             SetWindowPos(
                 hwnd,
                 None,
@@ -110,11 +94,14 @@ pub fn change_visibility(
                 0,
                 0,
                 0,
-                flags | SWP_NOZORDER | SWP_NOMOVE | SWP_HIDEWINDOW,
-            )?
-        };
-        Ok(false)
+                flags | SWP_NOZORDER | SWP_HIDEWINDOW,
+            )?;
+        }
     }
+    if visible {
+        handle.update(cx, |_, window, _| window.refresh())?;
+    }
+    Ok(())
 }
 
 fn work_area(monitor: HMONITOR) -> Result<RECT> {
@@ -168,19 +155,33 @@ fn place(hwnd: HWND, origin: POINT, dpi: i32, work: Option<RECT>) -> Result<()> 
     Ok(())
 }
 
+fn recover_bounds(hwnd: HWND) -> Result<()> {
+    let rect = window_rect(hwnd)?;
+    let origin = POINT {
+        x: rect.left,
+        y: rect.top,
+    };
+    let work = work_area(unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) })?;
+    position_pet(hwnd, Some(work), |_| origin)
+}
+
 fn drag_to(hwnd: HWND, cursor: POINT, grab: Point<Pixels>, drop: bool) -> Result<()> {
     // Only confine the whole pet on release. While dragging, its silhouette
     // can straddle a seam even if the cursor is still on the first display.
     let work = drop
         .then(|| work_area(unsafe { MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST) }))
         .transpose()?;
+    position_pet(hwnd, work, |dpi| anchored(cursor, grab, dpi))
+}
+
+fn position_pet(hwnd: HWND, work: Option<RECT>, origin: impl Fn(i32) -> POINT) -> Result<()> {
     let dpi = window_dpi(hwnd)?;
-    place(hwnd, anchored(cursor, grab, dpi), dpi, work)?;
+    place(hwnd, origin(dpi), dpi, work)?;
     // WM_DPICHANGED is synchronous. GPUI accepts Windows' suggested rect,
-    // which does not preserve the original logical point under the pointer.
+    // which need not preserve the logical grab point or the design size.
     let new_dpi = window_dpi(hwnd)?;
     if new_dpi != dpi {
-        place(hwnd, anchored(cursor, grab, new_dpi), new_dpi, work)?;
+        place(hwnd, origin(new_dpi), new_dpi, work)?;
     }
     Ok(())
 }
