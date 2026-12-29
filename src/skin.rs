@@ -35,9 +35,10 @@ struct Expressions {
     drag: Option<String>,
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
 struct Animations {
+    breathe: bool,
     blink: Option<BlinkSpec>,
 }
 
@@ -62,6 +63,7 @@ pub struct Skin {
     pub happy: Option<RgbaImage>,
     pub drag: Option<RgbaImage>,
     pub blink: Option<Blink<RgbaImage>>,
+    pub breathe: bool,
 }
 
 impl Skin {
@@ -84,6 +86,7 @@ impl Skin {
             happy: Some(happy),
             drag: Some(drag),
             blink: Some(blink),
+            breathe: true,
         })
     }
 
@@ -117,7 +120,8 @@ impl Skin {
         };
         let happy = optional(manifest.expressions.happy).context("无法加载 happy")?;
         let drag = optional(manifest.expressions.drag).context("无法加载 drag")?;
-        let blink = if let Some(spec) = manifest.animations.and_then(|a| a.blink) {
+        let animations = manifest.animations.unwrap_or_default();
+        let blink = if let Some(spec) = animations.blink {
             let [down, closed, up] = spec.frames.as_slice() else {
                 anyhow::bail!("blink 必须恰好指定三帧");
             };
@@ -145,6 +149,7 @@ impl Skin {
             happy,
             drag,
             blink,
+            breathe: animations.breathe,
         })
     }
 }

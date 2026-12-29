@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: LicenseRef-MITNC-1.1
 // Rights-Reserved: TDM reserved under EU 2019/790 Art. 4(3), subject to LICENSE
 
+mod breath;
 mod motion;
 
 use std::sync::Arc;
 
 use anyhow::Result;
+use breath::Breath;
 use gpui::{
     App, Context, MouseButton, MouseMoveEvent, Pixels, Point, RenderImage, Task, Timer,
     TitlebarOptions, Window, WindowBackgroundAppearance, WindowBounds, WindowKind, WindowOptions,
@@ -43,6 +45,7 @@ struct Pet {
     happy: Option<Arc<RenderImage>>,
     drag: Option<Arc<RenderImage>>,
     blink: Option<Blink<Arc<RenderImage>>>,
+    breath: Option<Breath>,
     press: Option<Press>,
     motion: Motion,
     timer: Option<Task<()>>,
@@ -109,7 +112,8 @@ impl Pet {
     fn set_pose(&mut self, pose: Pose, cx: &mut Context<Self>) {
         let step = self.blink.as_ref().map(|b| b.frame_time);
         // Replacing this single task cancels an interrupted blink or reaction.
-        self.timer = self.motion.enter(pose, step).map(|(delay, next)| {
+        let next = self.motion.enter(pose, step, self.breath.is_some());
+        self.timer = next.map(|(delay, next)| {
             cx.spawn(async move |this, cx| {
                 Timer::after(delay).await;
                 let _ = this.update(cx, |pet, cx| pet.set_pose(next, cx));
@@ -133,6 +137,7 @@ pub fn open(cx: &mut App, skin: Skin) -> Result<()> {
     let (tray, events) = Tray::install(&skin.idle)?;
     let pet = Pet {
         tray,
+        breath: skin.breathe.then(|| Breath::from_idle(&skin.idle)),
         idle: render_image(skin.idle),
         happy: skin.happy.map(render_image),
         drag: skin.drag.map(render_image),
@@ -235,11 +240,14 @@ impl Render for Pet {
             return div();
         }
         let image = match self.motion.pose {
+            Pose::Rising | Pose::Falling => self.breath.as_ref().map(|b| &b.middle),
+            Pose::LeanLeft => self.breath.as_ref().map(|b| &b.left),
+            Pose::LeanRight => self.breath.as_ref().map(|b| &b.right),
             Pose::Closing | Pose::Opening => self.blink.as_ref().map(|b| &b.half),
             Pose::Closed => self.blink.as_ref().map(|b| &b.closed),
             Pose::Happy => self.happy.as_ref(),
             Pose::Dragging => self.drag.as_ref(),
-            Pose::Idle => None,
+            Pose::Idle | Pose::Rest => None,
         }
         .unwrap_or(&self.idle);
         div()
@@ -342,6 +350,10 @@ mod tests {
             observed.borrow().as_slice(),
             &[
                 Pose::Idle,
+                Pose::Rising,
+                Pose::LeanLeft,
+                Pose::Falling,
+                Pose::Rest,
                 Pose::Closing,
                 Pose::Closed,
                 Pose::Opening,

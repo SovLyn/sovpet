@@ -101,6 +101,26 @@ fn drag_is_optional_and_must_not_change_the_hit_area() {
     assert!(Skin::load(root).is_err());
 }
 
+#[test]
+fn breathing_is_opt_in_and_needs_no_extra_artwork() {
+    let dir = package();
+    let root = dir.path();
+    assert!(!Skin::load(root).unwrap().breathe);
+    fs::write(
+        root.join("skin.toml"),
+        format!("{MANIFEST}[animations]\nbreathe = true\n"),
+    )
+    .unwrap();
+    let skin = Skin::load(root).unwrap();
+    assert!(skin.breathe && skin.blink.is_none());
+    fs::write(
+        root.join("skin.toml"),
+        format!("{MANIFEST}[animations]\nbreathe = 'true'\n"),
+    )
+    .unwrap();
+    assert!(Skin::load(root).is_err());
+}
+
 const BLINK: &str = "[animations.blink]
 frames = ['half.png', 'closed.png', 'half.png']
 frame_ms = 60
