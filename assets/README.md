@@ -12,6 +12,12 @@
 
 每张不超过 1 MiB，规格同下。路径无效、图片损坏或 alpha 错位会报错，不当作缺图跳过。
 
+### 最小示例 · 团雪
+
+| 参考 | 文件 | 用途与回退 |
+| --- | --- | --- |
+| <img src="snowcap/idle.png" width="96" alt="团雪待机"> | [snowcap/skin.toml](snowcap/skin.toml)、[snowcap/idle.png](snowcap/idle.png) | 1 份清单 + 1 张 384 × 384 RGBA8 PNG。`--skin assets/snowcap` 启动，托盘和命中区复用企鹅轮廓。刻意不配 `happy`，轻点仍待机。 |
+
 ## 内置芽芽 · 编译时必需 2 张 PNG
 
 | 参考 | 资产 ID | 当前项目路径 | 触发与用途 | 绘制要求 |
@@ -58,7 +64,7 @@
 - [ ] 仅替换内置图时：备份并同时替换两张图片，运行 `cargo test --locked --bin sovpet desktop::tests` 和 `cargo run --locked`。**只改内置图片不会更新旧的 exe。** 新增或改名时同步修改[图片引用](../src/skin.rs)和 [Cargo 打包白名单](../Cargo.toml)。
 - [ ] 轻点、拖动，确认透明处能点到下方窗口；隐藏后从托盘恢复，检查图标辨识度。打包前核对图片内容，白名单只检查路径，不检查授权。
 
-示例「芽芽」为本项目原创，适用仓库 [LICENSE](../LICENSE)。第三方素材保留原许可证，不因替换图片而自动改为 MITNC。
+示例「芽芽」和「团雪」均为本项目原创，适用仓库 [LICENSE](../LICENSE)。第三方素材保留原许可证，不因替换图片而自动改为 MITNC。
 
 ## 维护约定
 

@@ -1,0 +1,7 @@
+# Sovpet 原创示例「团雪」，清单与 idle.png 适用仓库 LICENSE（MITNC-1.1）。
+schema_version = 1
+id = "snowcap"
+name = "团雪"
+
+[expressions]
+idle = "idle.png"

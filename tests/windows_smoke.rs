@@ -91,7 +91,18 @@ fn drag_hide_and_restore() {
     let previous =
         unsafe { SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
     assert!(!previous.is_invalid());
-    let mut pet = PetProcess(Command::new(env!("CARGO_BIN_EXE_sovpet")).spawn().unwrap());
+    // Run sequentially: two topmost pets would obscure one another's hit tests.
+    exercise_pet(false);
+    exercise_pet(true);
+    unsafe { SetThreadDpiAwarenessContext(previous) };
+}
+
+fn exercise_pet(snowcap: bool) {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_sovpet"));
+    if snowcap {
+        command.args(["--skin", "assets/snowcap"]);
+    }
+    let mut pet = PetProcess(command.spawn().unwrap());
     let window = wait_for("visible pet", || {
         pet.find(w!("Zed::Window")).filter(|&h| visible(h))
     });
@@ -122,6 +133,11 @@ fn drag_hide_and_restore() {
             && !hits(side - 1, side - 1))
         .then_some(())
     });
+    // The cat's striped tail and the penguin's hat occupy opposite holes.
+    // Checking both catches a stale built-in window region on same-size skins.
+    let artwork_hit = |x, y| hits(x * side / 384, y * side / 384);
+    assert_eq!(artwork_hit(340, 158), !snowcap, "tail, snowcap={snowcap}");
+    assert_eq!(artwork_hit(295, 96), snowcap, "hat, snowcap={snowcap}");
     let coords = |x: i32, y: i32| ((y as isize) << 16) | (x as isize & 0xffff);
     let at_center = coords(center, center);
     pet.post(window, WM_MOUSEMOVE, 0, at_center);
@@ -144,5 +160,4 @@ fn drag_hide_and_restore() {
     assert_ne!(unsafe { GetForegroundWindow() }, window);
     pet.post(window, WM_CLOSE, 0, 0);
     assert!(wait_for("graceful exit", || pet.0.try_wait().unwrap()).success());
-    unsafe { SetThreadDpiAwarenessContext(previous) };
 }

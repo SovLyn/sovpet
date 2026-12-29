@@ -5,6 +5,8 @@
 
 ## 最小示例
 
+可直接运行 `cargo run --locked -- --skin assets/snowcap` 试用[团雪](../assets/snowcap/skin.toml)。它只有一张待机图，与内置芽芽采用不同轮廓。
+
 在 `assets/local/my-pet/` 下放入 `skin.toml` 和 `images/idle.png`。清单用 UTF-8 保存：
 
 ```toml

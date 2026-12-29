@@ -51,14 +51,14 @@ cargo run --locked
 若找不到托盘图标，展开 Windows 通知区域的隐藏图标列表。
 当前只读取本地资源，不联网、不截图、不保存个人数据。
 
-**想换形象？** 按[角色资产表](assets/README.md)准备一张 384 × 384 的透明待机 PNG，开心图可选。
-在同一皮肤目录放入 [skin.toml](docs/skins.md)，退出后带目录参数启动，无需重新编译：
+**想换形象？** 先退出桌宠，试试仓库里的企鹅「团雪」。这套皮肤只有待机图，轻点时不会切到芽芽的笑脸。
 
 ```sh
-cargo run --locked -- --skin assets/local/my-pet
+cargo run --locked -- --skin assets/snowcap
 ```
 
-也可以直接运行 `sovpet.exe --skin "D:\My Pets\my-pet"`。不带参数启动即恢复芽芽。
+制作自己的皮肤时，按[角色资产表](assets/README.md)准备一张 384 × 384 的透明待机 PNG 和 [skin.toml](docs/skins.md)，开心图可选。
+直接运行 `sovpet.exe --skin "D:\My Pets\my-pet"` 即可换肤，无需重新编译。不带参数启动即恢复芽芽。
 
 基础检查：
 

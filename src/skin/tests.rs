@@ -51,6 +51,26 @@ fn loads_the_declared_images_from_the_root_and_a_subdirectory() {
 }
 
 #[test]
+fn sample_skin_can_be_loaded_again_after_replacing_the_files() {
+    let dir = package();
+    let root = dir.path();
+    let sample = Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/snowcap");
+    fs::copy(sample.join("skin.toml"), root.join("skin.toml")).unwrap();
+    let idle = root.join("idle.png");
+    for _ in 0..3 {
+        fs::copy(sample.join("idle.png"), &idle).unwrap();
+        let skin = Skin::load(root).unwrap();
+        assert!(skin.happy.is_none());
+        assert_eq!(skin.idle[(340, 158)][3], 0);
+        drop(skin);
+        fs::write(&idle, IDLE).unwrap();
+        assert_eq!(Skin::load(root).unwrap().idle[(340, 158)][3], 255);
+        fs::remove_file(&idle).unwrap();
+    }
+    dir.close().unwrap();
+}
+
+#[test]
 fn omitted_or_missing_happy_stays_none() {
     let dir = package();
     let root = dir.path();
