@@ -13,10 +13,14 @@ use std::{
 use windows::{
     Win32::{
         Foundation::{HWND, LPARAM, POINT, RECT, WPARAM},
+        Graphics::Gdi::{
+            GetMonitorInfoW, HMONITOR, MONITOR_DEFAULTTONULL, MONITORINFO, MonitorFromRect,
+            MonitorFromWindow,
+        },
         UI::{
             HiDpi::{
-                DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForWindow,
-                SetThreadDpiAwarenessContext,
+                DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForMonitor, GetDpiForWindow,
+                MDT_EFFECTIVE_DPI, SetThreadDpiAwarenessContext,
             },
             WindowsAndMessaging::*,
         },
@@ -84,6 +88,14 @@ fn visible(hwnd: HWND) -> bool {
     unsafe { IsWindowVisible(hwnd).as_bool() }
 }
 
+fn coords(x: i32, y: i32) -> isize {
+    ((y as isize & 0xffff) << 16) | (x as isize & 0xffff)
+}
+
+fn physical_side(dpi: u32) -> i32 {
+    192 * dpi as i32 / 96
+}
+
 #[test]
 #[ignore = "opens a real topmost window; requires an unlocked desktop and Explorer tray"]
 fn drag_hide_and_restore() {
@@ -108,7 +120,7 @@ fn exercise_pet(snowcap: bool) {
     });
     let tray = wait_for("tray callback window", || pet.find(w!("tray_icon_app")));
     let area = rect(window);
-    let side = 192 * unsafe { GetDpiForWindow(window) } as i32 / 96;
+    let side = physical_side(unsafe { GetDpiForWindow(window) });
     assert_eq!(
         (area.right - area.left, area.bottom - area.top),
         (side, side)
@@ -138,7 +150,6 @@ fn exercise_pet(snowcap: bool) {
     let artwork_hit = |x, y| hits(x * side / 384, y * side / 384);
     assert_eq!(artwork_hit(340, 158), !snowcap, "tail, snowcap={snowcap}");
     assert_eq!(artwork_hit(295, 96), snowcap, "hat, snowcap={snowcap}");
-    let coords = |x: i32, y: i32| ((y as isize) << 16) | (x as isize & 0xffff);
     let at_center = coords(center, center);
     pet.post(window, WM_MOUSEMOVE, 0, at_center);
     pet.post(window, WM_LBUTTONDOWN, 1, at_center);
@@ -158,6 +169,112 @@ fn exercise_pet(snowcap: bool) {
     wait_for("restored pet", || visible(window).then_some(()));
     assert_eq!(rect(window), moved);
     assert_ne!(unsafe { GetForegroundWindow() }, window);
+    if !snowcap {
+        drag_across_seam(&pet, window);
+    }
     pet.post(window, WM_CLOSE, 0, 0);
     assert!(wait_for("graceful exit", || pet.0.try_wait().unwrap()).success());
+}
+
+fn work_and_dpi(monitor: HMONITOR) -> (RECT, u32) {
+    let mut info = MONITORINFO {
+        cbSize: size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    let (mut x, mut y) = (0, 0);
+    unsafe {
+        GetMonitorInfoW(monitor, &mut info).ok().unwrap();
+        GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut x, &mut y).unwrap();
+    }
+    (info.rcWork, x)
+}
+
+fn drag_across_seam(pet: &PetProcess, window: HWND) {
+    let (work, dpi) = work_and_dpi(unsafe { MonitorFromWindow(window, MONITOR_DEFAULTTONULL) });
+    // Probe the full height of each edge, even if the monitors are offset vertically.
+    let path = [work.right, work.left - 1].into_iter().find_map(|x| {
+        let strip = RECT {
+            left: x,
+            right: x + 1,
+            ..work
+        };
+        let monitor = unsafe { MonitorFromRect(&strip, MONITOR_DEFAULTTONULL) };
+        if monitor.is_invalid() {
+            return None;
+        }
+        let (other, other_dpi) = work_and_dpi(monitor);
+        let top = work.top.max(other.top);
+        let bottom = work.bottom.min(other.bottom);
+        let span = physical_side(dpi.max(other_dpi));
+        let width = (work.right - work.left).min(other.right - other.left);
+        if bottom - top < span || width < span + span / 2 {
+            return None;
+        }
+        let (seam, offset) = if work.right == other.left {
+            (work.right, span)
+        } else if work.left == other.right {
+            (work.left, -span)
+        } else {
+            return None;
+        };
+        Some((seam - offset, seam + offset, (top + bottom) / 2, other_dpi))
+    });
+    let Some((home, away, y, away_dpi)) = path else {
+        eprintln!("skipping cross-screen drag: no adjacent left/right work areas with enough room");
+        return;
+    };
+
+    // Stage only on the starting monitor. All crossings use mouse messages.
+    let half = physical_side(dpi) / 2;
+    assert_eq!(pid(window), pet.0.id());
+    unsafe {
+        SetWindowPos(
+            window,
+            None,
+            home - half,
+            y - half,
+            0,
+            0,
+            SWP_ASYNCWINDOWPOS | SWP_NOACTIVATE | SWP_NOSIZE | SWP_NOZORDER,
+        )
+        .unwrap();
+    }
+    let centered = |x: i32| {
+        let r = rect(window);
+        ((r.left + r.right - 2 * x).abs() <= 2 && (r.top + r.bottom - 2 * y).abs() <= 2)
+            .then_some(r)
+    };
+    wait_for("seam starting position", || centered(home));
+    let post = |message, keys, x| {
+        // The pointer stays on the same screen row; both client offsets change with DPI.
+        let r = rect(window);
+        pet.post(window, message, keys, coords(x - r.left, y - r.top));
+    };
+    // Odd step count avoids a monitor tie. One step lands outside the old window.
+    for steps in [25, 1] {
+        for (from, to, target_dpi) in [(home, away, away_dpi), (away, home, dpi)] {
+            post(WM_MOUSEMOVE, 0, from);
+            post(WM_LBUTTONDOWN, 1, from);
+            for step in 1..=steps {
+                let x = from + (to - from) * step / steps;
+                post(WM_MOUSEMOVE, 1, x);
+                let label = format!("drag {from} -> {to}, step {step}/{steps}, center ({x}, {y})");
+                wait_for(&label, || centered(x));
+            }
+            post(WM_LBUTTONUP, 0, to);
+            // Don't accept a single pre-release sample while GPUI is still resizing.
+            let side = physical_side(target_dpi);
+            let label = format!("drop at ({to}, {y}), {target_dpi} DPI, {side}x{side}");
+            let mut stable = 0;
+            wait_for(&label, || {
+                let matches = centered(to).is_some_and(|r| {
+                    r.right - r.left == side
+                        && r.bottom - r.top == side
+                        && unsafe { GetDpiForWindow(window) } == target_dpi
+                });
+                stable = if matches { stable + 1 } else { 0 };
+                (stable == 3).then_some(())
+            });
+        }
+    }
 }

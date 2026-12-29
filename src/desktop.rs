@@ -13,20 +13,18 @@ use breath::Breath;
 use gpui::{
     App, Context, MouseButton, MouseMoveEvent, Pixels, Point, RenderImage, Task, Timer,
     TitlebarOptions, Window, WindowBackgroundAppearance, WindowBounds, WindowKind, WindowOptions,
-    div, img, prelude::*, px, size,
+    canvas, div, img, prelude::*, px, size,
 };
 use image::{Frame, RgbaImage};
 use motion::{Motion, Pose};
 
 use crate::{
     platform::{
-        self,
+        self, PET_SIDE as SIDE,
         tray::{Command, Tray},
     },
     skin::{Blink, Skin},
 };
-
-const SIDE: i32 = 192;
 
 struct Press {
     grab: Point<Pixels>,
@@ -34,11 +32,11 @@ struct Press {
 }
 
 impl Press {
-    fn motion(&mut self, position: Point<Pixels>) -> Option<Point<Pixels>> {
+    fn motion(&mut self, position: Point<Pixels>) -> bool {
         // Client coordinates move with the window: always keep the grab point fixed.
         let delta = position - self.grab;
         self.dragged |= f32::from(delta.x).hypot(f32::from(delta.y)) >= 4.0;
-        self.dragged.then_some(delta)
+        self.dragged
     }
 }
 
@@ -56,19 +54,37 @@ struct Pet {
 
 impl Pet {
     fn mouse_move(&mut self, event: &MouseMoveEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(press) = &mut self.press else {
+            return;
+        };
         if event.pressed_button != Some(MouseButton::Left) {
             self.end_press(None, cx);
             return;
         }
-        let Some(delta) = self.press.as_mut().and_then(|p| p.motion(event.position)) else {
+        if !press.motion(event.position) {
             return;
-        };
-        if let Err(error) = platform::move_pet(window, cx, delta, event.position) {
+        }
+        if let Err(error) = platform::move_pet(window, cx, press.grab, event.position, false) {
             self.end_press(None, cx);
             eprintln!("Could not move Sovpet: {error:#}");
         } else if self.motion.pose != Pose::Dragging {
             self.set_pose(Pose::Dragging, cx);
         }
+    }
+
+    fn mouse_up(
+        &mut self,
+        event: &gpui::MouseUpEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(press) = &self.press
+            && press.dragged
+            && let Err(error) = platform::move_pet(window, cx, press.grab, event.position, true)
+        {
+            eprintln!("Could not drop Sovpet: {error:#}");
+        }
+        self.end_press(Some(event.position), cx);
     }
 
     fn end_press(&mut self, release: Option<Point<Pixels>>, cx: &mut Context<Self>) {
@@ -80,7 +96,7 @@ impl Pet {
             let blink = release.is_some() && self.blink.is_some();
             self.set_pose(if blink { Pose::Closing } else { Pose::Idle }, cx);
         } else if let Some(position) = release
-            && press.motion(position).is_none()
+            && !press.motion(position)
             && self.happy.is_some()
         {
             self.set_pose(Pose::Happy, cx);
@@ -200,7 +216,7 @@ pub fn open(cx: &mut App, skin: Skin) -> Result<()> {
     // SetWindowPos delivers WM_SIZE synchronously. Run it outside the GPUI window
     // update so its resize callback can update the viewport and draw the first frame.
     cx.spawn(async move |cx| {
-        if let Err(error) = platform::show_pet(handle.into(), cx, SIDE) {
+        if let Err(error) = platform::show_pet(handle.into(), cx) {
             platform::report_error(&format!("Sovpet 显示失败：{error:#}"));
             let _ = cx.update(|cx| cx.quit());
             return;
@@ -252,9 +268,26 @@ impl Render for Pet {
             Pose::Idle | Pose::Rest => None,
         }
         .unwrap_or(&self.idle);
+        let mouse_move = cx.listener(Self::mouse_move);
         div()
             .size_full()
             .cursor_pointer()
+            // GPUI captures the mouse on button down, but div.on_mouse_move
+            // filters out captured moves that have left the old hitbox.
+            .child(
+                canvas(
+                    |_, _, _| (),
+                    move |_, _, window, _| {
+                        window.on_mouse_event(move |event, phase, window, cx| {
+                            if phase.bubble() {
+                                mouse_move(event, window, cx);
+                            }
+                        });
+                    },
+                )
+                .absolute()
+                .size_full(),
+            )
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|pet, event: &gpui::MouseDownEvent, _, cx| {
@@ -265,16 +298,16 @@ impl Render for Pet {
                     });
                 }),
             )
-            .on_mouse_move(cx.listener(Self::mouse_move))
-            .on_mouse_up(
-                MouseButton::Left,
-                cx.listener(|pet, event: &gpui::MouseUpEvent, _, cx| {
-                    pet.end_press(Some(event.position), cx);
-                }),
-            )
+            .on_mouse_up(MouseButton::Left, cx.listener(Self::mouse_up))
             .on_mouse_up_out(
                 MouseButton::Left,
-                cx.listener(|pet, _, _, cx| pet.end_press(None, cx)),
+                cx.listener(|pet, event, window, cx| {
+                    if pet.press.as_ref().is_some_and(|p| p.dragged) {
+                        pet.mouse_up(event, window, cx);
+                    } else {
+                        pet.end_press(None, cx);
+                    }
+                }),
             )
             .on_mouse_up(
                 MouseButton::Right,
@@ -299,12 +332,9 @@ mod tests {
             grab,
             dragged: false,
         };
-        assert_eq!(press.motion(gpui::point(px(51.), px(58.))), None);
-        assert_eq!(
-            press.motion(gpui::point(px(50.), px(56.))),
-            Some(gpui::point(px(0.), px(-4.)))
-        );
-        assert!(press.motion(grab).is_some());
+        assert!(!press.motion(gpui::point(px(51.), px(58.))));
+        assert!(press.motion(gpui::point(px(50.), px(56.))));
+        assert!(press.motion(grab));
     }
 
     #[test]

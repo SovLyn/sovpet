@@ -27,6 +27,8 @@ use windows::Win32::{
     },
 };
 
+pub const PET_SIDE: i32 = 192;
+
 fn hwnd(window: &Window) -> Result<HWND> {
     let RawWindowHandle::Win32(handle) = HasWindowHandle::window_handle(window)?.as_raw() else {
         bail!("expected a Win32 GPUI window");
@@ -45,7 +47,7 @@ fn set_style(hwnd: HWND, index: WINDOW_LONG_PTR_INDEX, style: u32) -> Result<()>
     Ok(())
 }
 
-pub fn show_pet(handle: AnyWindowHandle, cx: &mut AsyncApp, logical_side: i32) -> Result<()> {
+pub fn show_pet(handle: AnyWindowHandle, cx: &mut AsyncApp) -> Result<()> {
     let hwnd = handle.update(cx, |_, window, _| hwnd(window))??;
     // The window belongs to GPUI on this thread. Preserve its composition flags.
     let extended = unsafe { GetWindowLongW(hwnd, GWL_EXSTYLE) } as u32;
@@ -57,9 +59,8 @@ pub fn show_pet(handle: AnyWindowHandle, cx: &mut AsyncApp, logical_side: i32) -
     )?;
 
     let work = work_area(unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) })?;
-    let dpi = unsafe { GetDpiForWindow(hwnd) as i32 };
-    ensure!(dpi > 0, "cannot determine window DPI");
-    let side = logical_side * dpi / 96;
+    let dpi = window_dpi(hwnd)?;
+    let side = PET_SIDE * dpi / 96;
     let margin = 24 * dpi / 96;
     unsafe {
         SetWindowPos(
@@ -129,55 +130,84 @@ fn fit(origin: i32, extent: i32, start: i32, end: i32) -> i32 {
     origin.clamp(start, (end - extent).max(start))
 }
 
+fn window_dpi(hwnd: HWND) -> Result<i32> {
+    let dpi = unsafe { GetDpiForWindow(hwnd) as i32 };
+    ensure!(dpi > 0, "cannot determine window DPI");
+    Ok(dpi)
+}
+
+fn window_rect(hwnd: HWND) -> Result<RECT> {
+    let mut rect = RECT::default();
+    unsafe { GetWindowRect(hwnd, &mut rect)? };
+    Ok(rect)
+}
+
+fn anchored(cursor: POINT, grab: Point<Pixels>, dpi: i32) -> POINT {
+    let physical = |value: Pixels| (f32::from(value) * dpi as f32 / 96.).round() as i32;
+    POINT {
+        x: cursor.x - physical(grab.x),
+        y: cursor.y - physical(grab.y),
+    }
+}
+
+fn place(hwnd: HWND, origin: POINT, dpi: i32, work: Option<RECT>) -> Result<()> {
+    let side = PET_SIDE * dpi / 96;
+    let (x, y) = match work {
+        Some(work) => (
+            fit(origin.x, side, work.left, work.right),
+            fit(origin.y, side, work.top, work.bottom),
+        ),
+        None => (origin.x, origin.y),
+    };
+    let rect = window_rect(hwnd)?;
+    if (rect.left, rect.top, rect.right, rect.bottom) != (x, y, x + side, y + side) {
+        unsafe {
+            SetWindowPos(hwnd, None, x, y, side, side, SWP_NOACTIVATE | SWP_NOZORDER)?;
+        }
+    }
+    Ok(())
+}
+
+fn drag_to(hwnd: HWND, cursor: POINT, grab: Point<Pixels>, drop: bool) -> Result<()> {
+    // Only confine the whole pet on release. While dragging, its silhouette
+    // can straddle a seam even if the cursor is still on the first display.
+    let work = drop
+        .then(|| work_area(unsafe { MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST) }))
+        .transpose()?;
+    let dpi = window_dpi(hwnd)?;
+    place(hwnd, anchored(cursor, grab, dpi), dpi, work)?;
+    // WM_DPICHANGED is synchronous. GPUI accepts Windows' suggested rect,
+    // which does not preserve the original logical point under the pointer.
+    let new_dpi = window_dpi(hwnd)?;
+    if new_dpi != dpi {
+        place(hwnd, anchored(cursor, grab, new_dpi), new_dpi, work)?;
+    }
+    Ok(())
+}
+
 pub fn move_pet(
     window: &Window,
     cx: &App,
-    delta: Point<Pixels>,
+    grab: Point<Pixels>,
     pointer: Point<Pixels>,
+    drop: bool,
 ) -> Result<()> {
-    let mut rect = RECT::default();
-    unsafe { GetWindowRect(hwnd(window)?, &mut rect)? };
+    let rect = window_rect(hwnd(window)?)?;
     let physical = |value: Pixels| (f32::from(value) * window.scale_factor()).round() as i32;
     let cursor = POINT {
         x: rect.left + physical(pointer.x),
         y: rect.top + physical(pointer.y),
     };
-    let work = work_area(unsafe { MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST) })?;
-    let x = fit(
-        rect.left + physical(delta.x),
-        rect.right - rect.left,
-        work.left,
-        work.right,
-    );
-    let y = fit(
-        rect.top + physical(delta.y),
-        rect.bottom - rect.top,
-        work.top,
-        work.bottom,
-    );
-    if (x, y) != (rect.left, rect.top) {
-        // Moving may synchronously trigger a DPI change. Reacquire the live handle
-        // and let GPUI process those callbacks outside the input listener.
-        let handle = window.window_handle();
-        cx.spawn(async move |cx| {
-            if let Ok(Ok(hwnd)) = handle.update(cx, |_, window, _| hwnd(window))
-                && let Err(error) = unsafe {
-                    SetWindowPos(
-                        hwnd,
-                        None,
-                        x,
-                        y,
-                        0,
-                        0,
-                        SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER,
-                    )
-                }
-            {
-                eprintln!("SetWindowPos failed: {error}");
-            }
-        })
-        .detach();
-    }
+    // Run outside GPUI's input listener so synchronous resize callbacks can run.
+    let handle = window.window_handle();
+    cx.spawn(async move |cx| {
+        if let Ok(Ok(hwnd)) = handle.update(cx, |_, window, _| hwnd(window))
+            && let Err(error) = drag_to(hwnd, cursor, grab, drop)
+        {
+            eprintln!("Could not position Sovpet: {error:#}");
+        }
+    })
+    .detach();
     Ok(())
 }
 
@@ -198,7 +228,17 @@ pub fn report_error(message: &str) {
 
 #[cfg(test)]
 mod tests {
-    use super::fit;
+    use super::{POINT, anchored, fit};
+    use gpui::{point, px};
+
+    #[test]
+    fn mixed_dpi_preserves_an_off_center_grab_on_a_negative_monitor() {
+        let cursor = POINT { x: -13, y: -20 };
+        let grab = point(px(48.), px(120.));
+        for (dpi, x, y) in [(144, -85, -200), (96, -61, -140), (120, -73, -170)] {
+            assert_eq!(anchored(cursor, grab, dpi), POINT { x, y });
+        }
+    }
 
     #[test]
     fn fit_respects_negative_monitors_and_small_work_areas() {
