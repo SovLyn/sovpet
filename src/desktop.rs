@@ -103,18 +103,33 @@ impl Pet {
         }
     }
 
-    fn watch_session(window: &Window, cx: &mut Context<Self>) -> Result<()> {
-        let states = platform::session::watch(window)?;
+    fn watch_desktop(window: &Window, cx: &mut Context<Self>) -> Result<()> {
+        use platform::session::Event;
+        let events = platform::session::watch(window)?;
+        let handle = window.window_handle();
         cx.spawn(async move |this, cx| {
-            while let Ok(unlocked) = states.recv().await {
-                let updated = this.update(cx, |pet, cx| {
-                    if pet.motion.unlocked != unlocked {
-                        pet.motion.unlocked = unlocked;
-                        pet.reset_motion(cx);
+            while let Ok(event) = events.recv().await {
+                let Ok(recover) = this.update(cx, |pet, cx| match event {
+                    Event::Unlocked(unlocked) => {
+                        if pet.motion.unlocked != unlocked {
+                            pet.motion.unlocked = unlocked;
+                            pet.reset_motion(cx);
+                        }
+                        None
                     }
-                });
-                if updated.is_err() {
+                    // The active drag owns the anchor and may straddle the seam.
+                    Event::DpiChanged if pet.press.as_ref().is_some_and(|p| p.dragged) => None,
+                    Event::DpiChanged | Event::DisplayChanged => {
+                        pet.end_press(None, cx);
+                        Some(pet.motion.visible)
+                    }
+                }) else {
                     break;
+                };
+                if let Some(visible) = recover
+                    && let Err(error) = platform::sync_display(handle, cx, visible)
+                {
+                    eprintln!("Sovpet 工作区恢复失败：{error:#}");
                 }
             }
         })
@@ -192,8 +207,8 @@ pub fn open(cx: &mut App, skin: Skin) -> Result<()> {
     .detach();
     let handle = cx.open_window(options, |window, cx| {
         cx.new(|cx: &mut Context<Pet>| {
-            if let Err(error) = Pet::watch_session(window, cx) {
-                eprintln!("Sovpet 无法监听锁屏，已暂停动画：{error:#}");
+            if let Err(error) = Pet::watch_desktop(window, cx) {
+                eprintln!("Sovpet 无法监听显示器和锁屏变化，已暂停动画：{error:#}");
             }
             let mut last_size = None;
             cx.observe_window_bounds(window, move |pet, window, _| {

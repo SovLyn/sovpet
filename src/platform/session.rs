@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: LicenseRef-MITNC-1.1
 // Rights-Reserved: TDM reserved under EU 2019/790 Art. 4(3), subject to LICENSE
 
-//! Only the current session's lock state, delivered on GPUI's existing UI thread.
+//! Desktop and session notifications on GPUI's existing UI thread.
 
 use anyhow::Result;
 use async_channel::{Receiver, Sender};
@@ -16,12 +16,20 @@ use windows::{
         UI::{
             Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass},
             WindowsAndMessaging::{
-                WM_NCDESTROY, WM_WTSSESSION_CHANGE, WTS_SESSION_LOCK, WTS_SESSION_UNLOCK,
+                SPI_SETWORKAREA, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_NCDESTROY, WM_SETTINGCHANGE,
+                WM_WTSSESSION_CHANGE, WTS_SESSION_LOCK, WTS_SESSION_UNLOCK,
             },
         },
     },
     core::PWSTR,
 };
+
+#[derive(Debug, PartialEq)]
+pub enum Event {
+    Unlocked(bool),
+    DisplayChanged,
+    DpiChanged,
+}
 
 fn initially_unlocked() -> bool {
     let mut data = PWSTR::null();
@@ -49,24 +57,28 @@ fn initially_unlocked() -> bool {
     }
 }
 
-pub fn watch(window: &gpui::Window) -> Result<Receiver<bool>> {
+pub fn watch(window: &gpui::Window) -> Result<Receiver<Event>> {
     subscribe(super::hwnd(window)?)
 }
 
-fn subscribe(hwnd: HWND) -> Result<Receiver<bool>> {
+fn subscribe(hwnd: HWND) -> Result<Receiver<Event>> {
     let (tx, rx) = async_channel::unbounded();
     // Each subclass owns one sender until WM_NCDESTROY. No GPUI calls from
     // the native callback: a message can arrive during a window update.
     unsafe {
-        WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION)?;
         let sender = Box::into_raw(Box::new(tx.clone()));
         if let Err(error) = SetWindowSubclass(hwnd, Some(on_message), 1, sender as usize).ok() {
             drop(Box::from_raw(sender));
-            let _ = WTSUnRegisterSessionNotification(hwnd);
             return Err(error.into());
         }
+        // Display recovery must work even when session notifications are unavailable.
+        match WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION) {
+            Ok(()) => {
+                let _ = tx.try_send(Event::Unlocked(initially_unlocked()));
+            }
+            Err(error) => eprintln!("Sovpet 无法监听锁屏，已暂停动画：{error:#}"),
+        }
     }
-    let _ = tx.try_send(initially_unlocked());
     Ok(rx)
 }
 
@@ -78,12 +90,25 @@ unsafe extern "system" fn on_message(
     id: usize,
     data: usize,
 ) -> LRESULT {
-    let sender = data as *mut Sender<bool>;
+    let sender = data as *mut Sender<Event>;
     match message {
+        WM_DISPLAYCHANGE => {
+            let _ = unsafe { &*sender }.try_send(Event::DisplayChanged);
+            // GPUI 0.2.2 calls ShowWindow(SW_SHOWNORMAL) when a monitor
+            // disappears. A tray-hidden, non-activating popup must not do that.
+            return LRESULT(0);
+        }
+        WM_SETTINGCHANGE if wparam.0 == SPI_SETWORKAREA.0 as usize => {
+            let _ = unsafe { &*sender }.try_send(Event::DisplayChanged);
+        }
+        WM_DPICHANGED => {
+            // Let GPUI update its scale, renderer and viewport synchronously first.
+            let _ = unsafe { &*sender }.try_send(Event::DpiChanged);
+        }
         WM_WTSSESSION_CHANGE => {
             let event = wparam.0 as u32;
             if matches!(event, WTS_SESSION_LOCK | WTS_SESSION_UNLOCK) {
-                let _ = unsafe { &*sender }.try_send(event == WTS_SESSION_UNLOCK);
+                let _ = unsafe { &*sender }.try_send(Event::Unlocked(event == WTS_SESSION_UNLOCK));
             }
         }
         WM_NCDESTROY => unsafe {
@@ -123,7 +148,7 @@ fn lock_events_on_a_private_window_stop_at_destruction() {
         .unwrap()
     };
     let states = subscribe(window).unwrap();
-    assert!(states.try_recv().unwrap());
+    assert_eq!(states.try_recv().unwrap(), Event::Unlocked(true));
     for event in [WTS_SESSION_LOCK, WTS_SESSION_UNLOCK] {
         unsafe {
             SendMessageW(
@@ -133,7 +158,10 @@ fn lock_events_on_a_private_window_stop_at_destruction() {
                 None,
             )
         };
-        assert_eq!(states.try_recv().unwrap(), event == WTS_SESSION_UNLOCK);
+        assert_eq!(
+            states.try_recv().unwrap(),
+            Event::Unlocked(event == WTS_SESSION_UNLOCK)
+        );
     }
     unsafe { DestroyWindow(window).unwrap() };
     assert!(states.is_closed());

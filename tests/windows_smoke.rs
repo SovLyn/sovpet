@@ -28,6 +28,9 @@ use windows::{
     core::{PCWSTR, w},
 };
 
+// tray-icon 0.29.0's private callback message; review when upgrading it.
+const TRAY_CALLBACK: u32 = 6002;
+
 struct PetProcess(Child);
 
 impl Drop for PetProcess {
@@ -163,8 +166,6 @@ fn exercise_pet(snowcap: bool) {
     pet.post(window, WM_RBUTTONUP, 0, at_center);
     wait_for("hidden pet", || (!visible(window)).then_some(()));
 
-    // tray-icon 0.29.0's private callback message; review when upgrading it.
-    const TRAY_CALLBACK: u32 = 6002;
     pet.post(tray, TRAY_CALLBACK, 0, WM_LBUTTONUP as isize);
     wait_for("restored pet", || visible(window).then_some(()));
     assert_eq!(rect(window), moved);
@@ -194,6 +195,7 @@ fn exercise_pet(snowcap: bool) {
             (visible(window) && rect(window) == moved).then_some(())
         });
         assert_ne!(unsafe { GetForegroundWindow() }, window);
+        display_recovery(&pet, window, tray);
         drag_across_seam(&pet, window);
     }
     pet.post(window, WM_CLOSE, 0, 0);
@@ -211,6 +213,77 @@ fn work_and_dpi(monitor: HMONITOR) -> (RECT, u32) {
         GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut x, &mut y).unwrap();
     }
     (info.rcWork, x)
+}
+
+fn display_recovery(pet: &PetProcess, window: HWND, tray: HWND) {
+    let (work, dpi) = work_and_dpi(unsafe { MonitorFromWindow(window, MONITOR_DEFAULTTONULL) });
+    let side = physical_side(dpi);
+    let expected = RECT {
+        left: work.right - side,
+        top: work.bottom - side,
+        right: work.right,
+        bottom: work.bottom,
+    };
+    // Only disturb our child's window, never change real display settings.
+    for (message, visible_before, force_show) in [
+        (WM_DISPLAYCHANGE, true, false),
+        (WM_SETTINGCHANGE, false, false),
+        (WM_DISPLAYCHANGE, false, true),
+    ] {
+        if !visible_before && visible(window) {
+            pet.post(tray, TRAY_CALLBACK, 0, WM_LBUTTONUP as isize);
+            wait_for("hide before display change", || {
+                (!visible(window)).then_some(())
+            });
+        }
+        let mut flags = SWP_NOACTIVATE | SWP_NOZORDER;
+        if force_show {
+            flags |= SWP_SHOWWINDOW;
+        }
+        assert_eq!(pid(window), pet.0.id());
+        unsafe {
+            SetWindowPos(
+                window,
+                None,
+                work.right - 128,
+                work.bottom - 128,
+                128,
+                128,
+                flags,
+            )
+            .unwrap();
+        }
+        assert_ne!(rect(window), expected);
+        let param = if message == WM_SETTINGCHANGE {
+            SPI_SETWORKAREA.0 as usize
+        } else {
+            32
+        };
+        // WM_SETTINGCHANGE is synchronous-only, even with a null lParam.
+        assert_ne!(
+            unsafe {
+                SendMessageTimeoutW(
+                    window,
+                    message,
+                    WPARAM(param),
+                    LPARAM(0),
+                    SMTO_ABORTIFHUNG,
+                    3000,
+                    None,
+                )
+            }
+            .0,
+            0
+        );
+        wait_for("display work area + DPI + visibility", || {
+            (visible(window) == visible_before && rect(window) == expected).then_some(())
+        });
+    }
+    pet.post(tray, TRAY_CALLBACK, 0, WM_LBUTTONUP as isize);
+    wait_for("restore after display change", || {
+        (visible(window) && rect(window) == expected).then_some(())
+    });
+    assert_ne!(unsafe { GetForegroundWindow() }, window);
 }
 
 fn drag_across_seam(pet: &PetProcess, window: HWND) {

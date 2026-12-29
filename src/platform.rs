@@ -19,10 +19,10 @@ use windows::Win32::{
     UI::{
         HiDpi::GetDpiForWindow,
         WindowsAndMessaging::{
-            GWL_EXSTYLE, GWL_STYLE, GetWindowLongW, GetWindowRect, HWND_TOPMOST, SWP_FRAMECHANGED,
-            SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE,
-            SWP_NOZORDER, SWP_SHOWWINDOW, SetWindowLongW, SetWindowPos, WINDOW_LONG_PTR_INDEX,
-            WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
+            GWL_EXSTYLE, GWL_STYLE, GetWindowLongW, GetWindowRect, HWND_TOPMOST, IsWindowVisible,
+            SWP_FRAMECHANGED, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER,
+            SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SetWindowLongW, SetWindowPos,
+            WINDOW_LONG_PTR_INDEX, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
         },
     },
 };
@@ -102,6 +102,18 @@ pub fn set_visible(handle: AnyWindowHandle, cx: &mut AsyncApp, visible: bool) ->
         handle.update(cx, |_, window, _| window.refresh())?;
     }
     Ok(())
+}
+
+pub fn sync_display(handle: AnyWindowHandle, cx: &mut AsyncApp, visible: bool) -> Result<()> {
+    let hwnd = handle.update(cx, |_, window, _| hwnd(window))??;
+    // Hide before relocating; in the opposite direction set_visible fits before showing.
+    if unsafe { IsWindowVisible(hwnd) }.as_bool() != visible {
+        set_visible(handle, cx, visible)?;
+        if visible {
+            return Ok(());
+        }
+    }
+    recover_bounds(hwnd)
 }
 
 fn work_area(monitor: HMONITOR) -> Result<RECT> {
