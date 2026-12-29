@@ -2,6 +2,8 @@
 // Rights-Reserved: TDM reserved under EU 2019/790 Art. 4(3), subject to LICENSE
 
 mod breath;
+#[cfg(test)]
+mod manual_lock;
 mod motion;
 
 use std::sync::Arc;
@@ -306,13 +308,13 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "opens a real GPUI pet for six seconds; requires an unlocked desktop and Explorer tray"]
+    #[ignore = "opens a real GPUI pet; requires an unlocked desktop and Explorer tray"]
     fn blink_then_hide_on_the_gpui_event_loop() {
         use std::{cell::RefCell, rc::Rc, time::Duration};
         let observed = Rc::new(RefCell::new(Vec::new()));
         let poses = observed.clone();
-        let paused = Rc::new(std::cell::Cell::new(false));
-        let result = paused.clone();
+        let outcome = Rc::new(std::cell::Cell::new(None));
+        let result = outcome.clone();
         gpui::Application::new().run(move |cx| {
             // This is a real window. Isolate the idle sequence from any click
             // during the observation period, which would preempt the blink.
@@ -327,21 +329,30 @@ mod tests {
             cx.observe(&handle.entity(cx).unwrap(), move |entity, cx| {
                 let pet = entity.read(cx);
                 let mut poses = poses.borrow_mut();
-                if poses.last() != Some(&pet.motion.pose) {
+                if !poses.ends_with(&[Pose::Opening, Pose::Idle])
+                    && poses.last() != Some(&pet.motion.pose)
+                {
                     poses.push(pet.motion.pose);
-                    if poses.ends_with(&[Pose::Opening, Pose::Idle]) {
-                        pet.tray.hide_pet();
-                    }
                 }
             })
             .detach();
             cx.spawn(async move |cx| {
-                Timer::after(Duration::from_secs(6)).await;
-                result.set(
-                    handle
-                        .read_with(cx, |pet, _| !pet.motion.visible && pet.timer.is_none())
-                        .unwrap_or(false),
-                );
+                Timer::after(Duration::from_secs(5)).await;
+                let check: Result<()> = async {
+                    if std::env::var("SOVPET_VERIFY_LOCK").as_deref() == Ok("1") {
+                        manual_lock::observe_lock_cycle(handle, cx).await?;
+                    }
+                    handle.read_with(cx, |pet, _| pet.tray.hide_pet())?;
+                    Timer::after(Duration::from_secs(1)).await;
+                    anyhow::ensure!(
+                        handle
+                            .read_with(cx, |pet, _| !pet.motion.visible && pet.timer.is_none())?,
+                        "隐藏后仍有动画任务"
+                    );
+                    Ok(())
+                }
+                .await;
+                result.set(Some(check));
                 let _ = handle.update(cx, |_, window, _| window.remove_window());
             })
             .detach();
@@ -360,7 +371,7 @@ mod tests {
                 Pose::Idle
             ]
         );
-        assert!(paused.get());
+        outcome.take().expect("桌宠提前退出").unwrap();
     }
 
     #[test]

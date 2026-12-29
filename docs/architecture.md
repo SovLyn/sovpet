@@ -1,6 +1,6 @@
 # 架构草案
 
-状态：M2 开发中。`src/skin.rs` 在创建窗口前加载、校验和解码一套皮肤，`src/desktop.rs` 负责 GPUI 视图与纹理，`src/platform.rs` 负责原生窗口。下表是长期设计。
+状态：M2 本地皮肤与轻动态已完成。`src/skin.rs` 在创建窗口前加载、校验和解码一套皮肤，`src/desktop.rs` 负责 GPUI 视图与纹理，`src/platform.rs` 负责原生窗口。下表是长期设计。
 
 ## 基本选择
 

@@ -4,7 +4,8 @@
 
 目标是一个有性格、能记住少量偏好、知道何时保持安静的桌面角色，而不是自动执行任务的 Agent。
 
-> **当前状态：M2 · 本地皮肤。** Windows 原型默认显示内置的「芽芽」小猫，也能在启动时指定外部皮肤。
+> **当前状态：M2 · 本地皮肤与轻动态已完成。** Windows 原型默认显示内置的「芽芽」小猫，也能在启动时指定外部皮肤。
+> 原生窗口合成、焦点和混合 DPI 多屏等 [M1 人工复核项](docs/roadmap.md)仍保留。
 > 尚未接入云端 AI、截图、系统通知或长期记忆。下方首版方向不是已完成功能清单。
 
 ## 首版方向
@@ -69,7 +70,7 @@ cargo test --locked
 cargo clippy --all-targets --locked -- -D warnings
 ```
 
-交互式 Windows 桌面另可执行 `cargo test --locked --test windows_smoke -- --ignored`，会短暂弹出小猫并自动关闭。
+交互式 Windows 桌面另可执行 `cargo test --locked --test windows_smoke -- --ignored`，会依次启动并关闭芽芽和团雪。
 测试覆盖范围、人工复核项与 Release 占用记录见 [开发文档](docs/development.md)。
 
 ## 技术方向
