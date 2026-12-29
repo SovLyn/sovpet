@@ -1,6 +1,6 @@
 # 架构草案
 
-状态：设计提案。当前代码只有 `src/main.rs` 的说明性入口，没有实现下述模块。
+状态：M1 原型。`src/desktop.rs` 负责 GPUI 视图与图片加载，`src/platform.rs` 负责原生窗口；下表是长期设计。
 
 ## 基本选择
 
@@ -56,8 +56,9 @@
 
 ## GPUI 验证是前置条件
 
-已查到的文档支持原生 Windows / macOS 和透明背景，但这不是本机验证结果。
-特别要区分 alpha 透明与鼠标输入穿透：GPUI 文档中的 `set_input_region` 标注为 Wayland only，不能直接当作 Windows 方案。
+当前使用 GPUI 0.2.2 的透明弹窗。Windows 后端没有按 `focus: false` 处理首次显示，
+所以先隐藏创建，取得原生句柄后再用 `SetWindowPos` 在工作区右下角无激活显示。
+必须区分 alpha 透明与鼠标输入穿透，不能用背景透明选项代替命中测试。
 
 必须验证：
 
@@ -91,10 +92,8 @@ GPUI 和截图候选库的跨平台能力只是后续起点，不等于 macOS �
 
 ## 参考与版本策略
 
-- [GPUI 0.3.0 文档](https://docs.rs/crate/gpui/0.3.0)
-- [透明背景](https://docs.rs/gpui/0.3.0/gpui/enum.WindowBackgroundAppearance.html)
-- [输入区域 interface](https://docs.rs/gpui/0.3.0/gpui/struct.Window.html#method.set_input_region)
+- [GPUI 0.2.2 文档](https://docs.rs/crate/gpui/0.2.2)
+- [透明背景](https://docs.rs/gpui/0.2.2/gpui/enum.WindowBackgroundAppearance.html)
 - [XCap](https://github.com/nashaofu/xcap)
 
-上述 GPUI 版本仅是本次调研依据，不是已验证依赖。
-实际接入时固定一个可构建版本；若必须使用 Git 依赖，固定 commit，不追随浮动分支。
+GPUI 版本选择见 [开发文档](development.md)；若必须使用 Git 依赖，固定 commit，不追随浮动分支。

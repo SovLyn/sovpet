@@ -21,6 +21,17 @@ include = [
     "docs/privacy.md",
     "docs/skins.md",
     "assets/README.md",
+    "assets/sprout.png",
 ]
 
-[dependencies]
+[target.'cfg(windows)'.dependencies]
+anyhow = "1"
+gpui = { version = "=0.2.2", default-features = false, features = ["windows-manifest"] }
+image = { version = "0.25", default-features = false, features = ["png"] }
+raw-window-handle = { version = "0.6", features = ["std"] }
+windows = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_UI_HiDpi",
+    "Win32_UI_WindowsAndMessaging",
+] }

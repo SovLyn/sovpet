@@ -2,11 +2,12 @@
 
 ## 当前工程
 
-仓库使用 Rust 2024 edition，目前只有无第三方依赖的二进制入口。
-安装 Rust 工具链、Cargo、rustfmt 和 Clippy 即可执行当前检查。
-Windows 上编译还需要所选工具链对应的 linker；通常使用 MSVC 构建工具。
-GPUI 尚未接入，其 SDK、图形后端和 Rust 版本要求在原型阶段单独验证。
-当前不承诺一个覆盖未来依赖的 MSRV，也不自动更新开发者的工具链。
+Windows 原型已在 `x86_64-pc-windows-msvc`、Rust / Cargo 1.95.0 下构建。
+使用 Rust 2024 edition、Visual Studio C++ 构建工具和 Windows SDK；运行需要支持 DirectX 11 的交互式桌面。
+GPUI 需要 SDK 的 `fxc.exe` 编译着色器，若未找到可设置 `GPUI_FXC_PATH` 指向该文件。检查还需 rustfmt 和 Clippy。
+
+固定 `gpui = 0.2.2`：0.3.0 的 `gpui-macros` 调用 `trim_prefix`，在本机 Rust 1.95 上报 E0658。
+不要为此修改全局工具链或注册表缓存。升级 GPUI 时需重新验证窗口行为和构建要求。
 
 ```sh
 cargo run --locked
@@ -16,8 +17,8 @@ cargo test --locked
 cargo clippy --all-targets --locked -- -D warnings
 ```
 
-当前 `cargo run` 只输出项目状态后退出。
-当前没有功能测试；`cargo test` 成功仅证明测试构建路径未失败。
+`cargo run` 会启动常驻窗口，需要交互式桌面；`cargo run --release --locked` 不附带调试控制台。
+非 Windows 构建仅报告平台不支持，不验证桌宠逻辑。
 
 ## 代码约定
 
