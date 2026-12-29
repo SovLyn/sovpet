@@ -54,7 +54,26 @@ pub fn open(cx: &mut App) -> Result<()> {
         }
     })
     .detach();
-    let handle = cx.open_window(options, |_, cx| cx.new(|_| pet))?;
+    let handle = cx.open_window(options, |window, cx| {
+        cx.new(|cx: &mut Context<Pet>| {
+            let mut last_size = None;
+            cx.observe_window_bounds(window, move |pet, window, _| {
+                let size = window
+                    .viewport_size()
+                    .map(|v| (f32::from(v) * window.scale_factor()).round() as i32);
+                if size.width <= 0 || size.height <= 0 || last_size == Some(size) {
+                    return;
+                }
+                last_size = Some(size);
+                if let Err(error) = platform::shape::apply(window, &pet.idle, size) {
+                    platform::report_error(&format!("Sovpet 窗口轮廓设置失败：{error:#}"));
+                    window.remove_window();
+                }
+            })
+            .detach();
+            pet
+        })
+    })?;
     // SetWindowPos delivers WM_SIZE synchronously. Run it outside the GPUI window
     // update so its resize callback can update the viewport and draw the first frame.
     cx.spawn(async move |cx| {
@@ -77,7 +96,11 @@ impl Render for Pet {
         div()
             .size_full()
             .on_mouse_up(MouseButton::Right, |_, window, _| window.remove_window())
-            .child(img(self.idle.clone()).size_full())
+            .child(
+                img(self.idle.clone())
+                    .size_full()
+                    .object_fit(gpui::ObjectFit::Fill),
+            )
     }
 }
 

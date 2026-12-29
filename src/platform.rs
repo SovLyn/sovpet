@@ -3,6 +3,8 @@
 
 //! Native Windows behavior for the GPUI-owned desktop window.
 
+pub mod shape;
+
 use anyhow::{Result, bail, ensure};
 use gpui::{AnyWindowHandle, AsyncApp, Window};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
