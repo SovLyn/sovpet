@@ -7,7 +7,7 @@
 
 **默认本地。** 未创建 `%LOCALAPPDATA%\Sovpet\config.toml` 或 `deepseek_enabled = false` 时，仅显示固定回复。仅执行粘贴时读取剪贴板，复制或剪切时才写入系统剪贴板。输入、请求和回复只在本次交互所需的内存中处理，不建立历史记录，不把正文、密钥或完整响应写入日志。
 
-**主动启用。** 按[配置步骤](../README.md#启用-deepseek-可选)单独创建开关和 Windows 普通凭据。配置文件仅允许 `deepseek_enabled` 布尔值，不接受地址、密钥或模型名；格式错误时不发送。`skin.toml` 不能更改模型、密钥或人格。开关在启动时读取，启用后每次请求前再确认；更改后请重启。只有在启用状态下主动发送时，才读取当前 Windows 账户的 `Sovpet/DeepSeek` 凭据。凭据缺失或不可用时不请求模型，桌宠仍可用。
+**主动启用。** 按[配置步骤](../README.md#启用-deepseek)单独创建开关和 Windows 普通凭据。配置文件仅允许 `deepseek_enabled` 布尔值，不接受地址、密钥或模型名；格式错误时不发送。`skin.toml` 不能更改模型、密钥或人格。开关在启动时读取，启用后每次请求前再确认；更改后请重启。只有在启用状态下主动发送时，才读取当前 Windows 账户的 `Sovpet/DeepSeek` 凭据。凭据缺失或不可用时不请求模型，桌宠仍可用。
 
 **发送内容。** 空输入栏显示「发送给 DeepSeek…」。按 Enter 后向 `https://api.deepseek.com/chat/completions` 依次发送内置 `system` 引导提示词和一条 `user` 消息。提示词只描述桌宠的语气、回复长度和能力边界，计入输入用量；用户文字最多 2,000 个 Unicode 标量值。使用 `deepseek-flash`、非思考、非流式，输出最多 256 tokens。不附带历史、其他应用信息、截图、记忆或皮肤内容。不请求搜索或工具调用，不跟随重定向。仅把返回的 `message.content` 作为纯文本显示。
 
