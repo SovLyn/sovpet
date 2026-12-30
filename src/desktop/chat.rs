@@ -176,9 +176,25 @@ fn finish(
     Ok(())
 }
 
+pub(super) fn show_aside(
+    pet: WindowHandle<Pet>,
+    text: &'static str,
+    cx: &mut AsyncApp,
+) -> Result<AnyWindowHandle> {
+    let kind = Kind::Aside;
+    let window = cx
+        .update(|cx| cx.open_window(options(kind, cx), |_, cx| cx.new(|_| Aside(text))))??
+        .into();
+    show(pet, Pane { window, kind }, cx)?;
+    Ok(window)
+}
+
 fn show(pet: WindowHandle<Pet>, pane: Pane, cx: &mut AsyncApp) -> Result<()> {
     let result = pet
-        .update(cx, |pet, _, _| pet.pane = Some(pane))
+        .update(cx, |state, _, cx| {
+            state.pane = Some(pane);
+            state.sync_asides(pet, cx);
+        })
         .and_then(|_| pane.show(pet.into(), cx));
     if result.is_err() {
         let _ = pane
@@ -196,7 +212,14 @@ fn options(kind: Kind, cx: &App) -> WindowOptions {
             cx,
         )),
         titlebar: Some(TitlebarOptions {
-            title: Some("Sovpet · 聊一聊".into()),
+            title: Some(
+                if kind == Kind::Aside {
+                    "Sovpet · 搭话"
+                } else {
+                    "Sovpet · 聊一聊"
+                }
+                .into(),
+            ),
             // WS_POPUP already removes the frame; GPUI's custom titlebar
             // mode would inset the client area by invisible frame space.
             ..Default::default()
@@ -231,7 +254,7 @@ impl Reply {
         .detach();
         Self {
             focus,
-            text: "听到了，我在呢。".into(),
+            text: "我在呢，耳朵借你。".into(),
             scroll: gpui::ScrollHandle::new(),
             pending: None,
         }
@@ -310,9 +333,29 @@ impl Reply {
     }
 }
 
+fn bubble() -> gpui::Div {
+    chat_frame::surface()
+        .border_1()
+        .border_color(rgba(0xffffff22))
+        .px(px(REPLY_PADDING))
+        .py(px(10.))
+        .line_height(px(CHAT_LINE_HEIGHT as f32))
+        .text_size(px(REPLY_FONT))
+        .text_color(rgb(0xf3f6f5))
+}
+
+// No focus handle, key bindings, activation observer or model request.
+struct Aside(&'static str);
+
+impl Render for Aside {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        bubble().child(self.0)
+    }
+}
+
 impl Render for Reply {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        chat_frame::surface()
+        bubble()
             .track_focus(&self.focus)
             .on_key_down(|event, window, cx| {
                 if event.keystroke.key == "escape" && !event.keystroke.modifiers.modified() {
@@ -320,13 +363,6 @@ impl Render for Reply {
                     cx.stop_propagation();
                 }
             })
-            .border_1()
-            .border_color(rgba(0xffffff22))
-            .px(px(REPLY_PADDING))
-            .py(px(10.))
-            .line_height(px(CHAT_LINE_HEIGHT as f32))
-            .text_size(px(REPLY_FONT))
-            .text_color(rgb(0xf3f6f5))
             .child(
                 gpui::div()
                     .id("reply-body")
@@ -340,6 +376,7 @@ impl Render for Reply {
 
 #[cfg(test)]
 mod tests {
+    mod asides;
     mod recovery;
 
     use std::{
@@ -372,6 +409,12 @@ mod tests {
     #[test]
     #[ignore = "opens real chat windows; requires an unlocked desktop and Explorer tray"]
     fn local_chat_in_real_windows() {
+        run_local(exercise);
+    }
+
+    fn run_local(
+        check: impl AsyncFnOnce(WindowHandle<Pet>, &mut AsyncApp) -> Result<()> + 'static,
+    ) {
         let outcome = Rc::new(RefCell::new(None));
         let result = outcome.clone();
         gpui::Application::new().run(move |cx| {
@@ -382,7 +425,7 @@ mod tests {
                 .find_map(|w| w.downcast::<Pet>())
                 .unwrap();
             cx.spawn(async move |cx| {
-                result.replace(Some(exercise(pet, cx).await));
+                result.replace(Some(check(pet, cx).await));
                 let _ = pet.update(cx, |_, window, _| window.remove_window());
             })
             .detach();
@@ -513,7 +556,7 @@ mod tests {
                 .flatten()
                 .unwrap()
                 .update(cx, |reply, cx| {
-                    assert_eq!(reply.text.as_ref(), "听到了，我在呢。");
+                    assert_eq!(reply.text.as_ref(), "我在呢，耳朵借你。");
                     reply.wait(pet, source, rx, cx);
                     assert_eq!(reply.text.as_ref(), "…");
                     cx.notify();

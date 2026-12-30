@@ -15,13 +15,14 @@ use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use windows::Win32::{
     Foundation::{GetLastError, HWND, POINT, RECT, SetLastError, WIN32_ERROR},
     Graphics::Gdi::{
-        GetMonitorInfoW, HMONITOR, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint,
-        MonitorFromWindow,
+        ClientToScreen, GetMonitorInfoW, HMONITOR, MONITOR_DEFAULTTONEAREST, MONITORINFO,
+        MonitorFromPoint, MonitorFromWindow,
     },
     UI::{
         HiDpi::GetDpiForWindow,
         WindowsAndMessaging::{
-            GWL_EXSTYLE, GWL_STYLE, GetWindowLongW, GetWindowRect, HWND_TOPMOST, IsWindowVisible,
+            GWL_EXSTYLE, GWL_STYLE, GetClientRect, GetDesktopWindow, GetForegroundWindow,
+            GetShellWindow, GetWindowLongW, GetWindowRect, HWND_TOPMOST, IsWindowVisible,
             SWP_FRAMECHANGED, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER,
             SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SetWindowLongW, SetWindowPos,
             WINDOW_LONG_PTR_INDEX, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
@@ -119,12 +120,47 @@ pub fn sync_display(handle: AnyWindowHandle, cx: &mut AsyncApp, visible: bool) -
 }
 
 fn work_area(monitor: HMONITOR) -> Result<RECT> {
+    Ok(monitor_info(monitor)?.rcWork)
+}
+
+fn monitor_info(monitor: HMONITOR) -> Result<MONITORINFO> {
     let mut info = MONITORINFO {
         cbSize: size_of::<MONITORINFO>() as u32,
         ..Default::default()
     };
     unsafe { GetMonitorInfoW(monitor, &mut info).ok()? };
-    Ok(info.rcWork)
+    Ok(info)
+}
+
+// Only check geometry when a local aside is due. Client bounds exclude the
+// invisible resize borders of ordinary maximized windows. Skip on uncertainty.
+pub(crate) fn foreground_is_windowed() -> bool {
+    unsafe {
+        let hwnd = GetForegroundWindow();
+        if hwnd.is_invalid() {
+            return false;
+        }
+        if hwnd == GetShellWindow() || hwnd == GetDesktopWindow() {
+            return true;
+        }
+        let Ok(info) = monitor_info(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST)) else {
+            return false;
+        };
+        let mut client = RECT::default();
+        let mut origin = POINT::default();
+        if GetClientRect(hwnd, &mut client).is_err() || !ClientToScreen(hwnd, &mut origin).as_bool()
+        {
+            return false;
+        }
+        !covers_monitor(origin, client, info.rcMonitor)
+    }
+}
+
+fn covers_monitor(origin: POINT, client: RECT, screen: RECT) -> bool {
+    origin.x <= screen.left
+        && origin.y <= screen.top
+        && origin.x + client.right >= screen.right
+        && origin.y + client.bottom >= screen.bottom
 }
 
 fn fit(origin: i32, extent: i32, start: i32, end: i32) -> i32 {
@@ -250,7 +286,7 @@ pub fn report_error(message: &str) {
 
 #[cfg(test)]
 mod tests {
-    use super::{POINT, anchored, fit};
+    use super::{POINT, RECT, anchored, covers_monitor, fit};
     use gpui::{point, px};
 
     #[test]
@@ -260,6 +296,36 @@ mod tests {
         for (dpi, x, y) in [(144, -85, -200), (96, -61, -140), (120, -73, -170)] {
             assert_eq!(anchored(cursor, grab, dpi), POINT { x, y });
         }
+    }
+
+    #[test]
+    fn fullscreen_uses_the_whole_monitor_not_the_work_area() {
+        let screen = RECT {
+            left: -1920,
+            top: -100,
+            right: 0,
+            bottom: 980,
+        };
+        let origin = POINT { x: -1920, y: -100 };
+        let client = RECT {
+            right: 1920,
+            bottom: 1080,
+            ..RECT::default()
+        };
+        assert!(covers_monitor(origin, client, screen));
+        assert!(!covers_monitor(
+            origin,
+            RECT {
+                bottom: 1040,
+                ..client
+            },
+            screen
+        ));
+        assert!(!covers_monitor(
+            POINT { x: -1900, ..origin },
+            client,
+            screen
+        ));
     }
 
     #[test]

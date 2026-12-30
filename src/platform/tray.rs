@@ -8,19 +8,21 @@ use async_channel::{Receiver, Sender};
 use image::{RgbaImage, imageops};
 use tray_icon::{
     Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent,
-    menu::{Menu, MenuEvent, MenuItem},
+    menu::{CheckMenuItem, Menu, MenuEvent, MenuItem},
 };
 
 pub enum Command {
     Hide,
     Toggle,
     Chat { restore: bool },
+    QuietChanged,
     Quit,
 }
 
 pub struct Tray {
     // Dropping the last icon handle removes it from the notification area.
     _icon: TrayIcon,
+    quiet: CheckMenuItem,
     commands: Sender<Command>,
 }
 
@@ -30,8 +32,9 @@ impl Tray {
         let icon = Icon::from_rgba(thumbnail.into_raw(), 32, 32)?;
         let chat = MenuItem::with_id("chat", "聊一聊", true, None);
         let toggle = MenuItem::with_id("toggle", "显示 / 隐藏", true, None);
+        let quiet = CheckMenuItem::with_id("quiet", "勿扰（暂停主动搭话）", true, false, None);
         let quit = MenuItem::with_id("quit", "退出 Sovpet", true, None);
-        let menu = Menu::with_items(&[&chat, &toggle, &quit])?;
+        let menu = Menu::with_items(&[&chat, &toggle, &quiet, &quit])?;
         let icon = TrayIconBuilder::new()
             .with_icon(icon)
             .with_tooltip("Sovpet · 左键显示 / 隐藏，右键菜单")
@@ -47,6 +50,7 @@ impl Tray {
             let command = match event.id.as_ref() {
                 "chat" => Command::Chat { restore: true },
                 "toggle" => Command::Toggle,
+                "quiet" => Command::QuietChanged,
                 "quit" => Command::Quit,
                 _ => return,
             };
@@ -66,10 +70,21 @@ impl Tray {
         Ok((
             Self {
                 _icon: icon,
+                quiet,
                 commands,
             },
             events,
         ))
+    }
+
+    pub fn quiet(&self) -> bool {
+        self.quiet.is_checked()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_quiet_for_test(&self, quiet: bool) {
+        self.quiet.set_checked(quiet);
+        self.commands.try_send(Command::QuietChanged).unwrap();
     }
 
     pub fn open_chat(&self) {

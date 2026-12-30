@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: LicenseRef-MITNC-1.1
 // Rights-Reserved: TDM reserved under EU 2019/790 Art. 4(3), subject to LICENSE
 
+mod aside;
 mod breath;
 mod chat;
 mod chat_frame;
@@ -64,6 +65,7 @@ struct Pet {
     press: Option<Press>,
     motion: Motion,
     timer: Option<Task<()>>,
+    aside_timer: Option<Task<()>>,
     mode: Mode,
     pane: Option<platform::chat::Pane>,
     tray: Tray,
@@ -86,6 +88,7 @@ impl Pet {
             self.end_press(None, cx);
             eprintln!("Could not move Sovpet: {error:#}");
         } else if self.motion.pose != Pose::Dragging {
+            self.dismiss_aside(cx);
             self.set_pose(Pose::Dragging, cx);
         }
     }
@@ -135,6 +138,7 @@ impl Pet {
         use platform::session::Event;
         let events = platform::session::watch(window)?;
         let handle = window.window_handle();
+        let pet_window = handle.downcast::<Pet>().unwrap();
         cx.spawn(async move |this, cx| {
             while let Ok(event) = events.recv().await {
                 let Ok(recover) = this.update(cx, |pet, cx| match event {
@@ -146,6 +150,7 @@ impl Pet {
                         if !unlocked {
                             pet.dismiss_chat(cx);
                         }
+                        pet.sync_asides(pet_window, cx);
                         None
                     }
                     // The active drag owns the anchor and may straddle the seam.
@@ -219,6 +224,7 @@ pub fn open(cx: &mut App, skin: Skin, mode: Mode) -> Result<()> {
         press: None,
         motion: Motion::default(),
         timer: None,
+        aside_timer: None,
         pane: None,
     };
     let side = px(SIDE as f32);
@@ -268,10 +274,11 @@ pub fn open(cx: &mut App, skin: Skin, mode: Mode) -> Result<()> {
             if !windows.contains(&handle.into()) {
                 cx.quit();
             } else {
-                let _ = handle.update(cx, |pet, _, _| {
+                let _ = handle.update(cx, |pet, _, cx| {
                     if pet.pane.is_some_and(|pane| !windows.contains(&pane.window)) {
                         pet.pane = None;
                     }
+                    pet.sync_asides(handle, cx);
                 });
             }
         });
@@ -288,6 +295,7 @@ pub fn open(cx: &mut App, skin: Skin, mode: Mode) -> Result<()> {
         let _ = handle.update(cx, |pet, _, cx| {
             pet.motion.visible = true;
             pet.reset_motion(cx);
+            pet.sync_asides(handle, cx);
         });
         while let Ok(command) = events.recv().await {
             // The tray reflects the user's intent, not a native show flag that
@@ -304,6 +312,10 @@ pub fn open(cx: &mut App, skin: Skin, mode: Mode) -> Result<()> {
                         window.remove_window();
                     });
                     break;
+                }
+                Command::QuietChanged => {
+                    let _ = handle.update(cx, |pet, _, cx| pet.sync_asides(handle, cx));
+                    continue;
                 }
                 Command::Hide => false,
                 Command::Toggle => !visible,
@@ -342,6 +354,7 @@ fn set_pet_visible(
             pet.dismiss_chat(cx);
         }
         pet.reset_motion(cx);
+        pet.sync_asides(handle, cx);
     })
 }
 
