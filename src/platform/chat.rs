@@ -3,34 +3,50 @@
 
 //! Place the small GPUI chat windows without changing the pet's hit region.
 
-use anyhow::Result;
+use anyhow::{Result, ensure};
 use gpui::{AnyWindowHandle, AsyncApp};
-use windows::Win32::{
-    Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM},
-    Graphics::Gdi::{MONITOR_DEFAULTTONEAREST, MonitorFromWindow},
-    UI::{
-        Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass},
-        WindowsAndMessaging::{
-            GWL_EXSTYLE, GWL_STYLE, GetWindowLongW, HWND_TOPMOST, MA_NOACTIVATE, SWP_FRAMECHANGED,
-            SWP_NOACTIVATE, SWP_NOOWNERZORDER, SWP_NOZORDER, SWP_SHOWWINDOW, SetForegroundWindow,
-            SetWindowPos, WM_DISPLAYCHANGE, WM_MOUSEACTIVATE, WM_NCDESTROY, WS_EX_NOACTIVATE,
-            WS_EX_TOOLWINDOW, WS_POPUP,
+use windows::{
+    Win32::{
+        Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM},
+        Graphics::Gdi::{
+            CreateRoundRectRgn, MONITOR_DEFAULTTONEAREST, MonitorFromWindow, SetWindowRgn,
+        },
+        UI::{
+            Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass},
+            WindowsAndMessaging::{
+                GWL_EXSTYLE, GWL_STYLE, GetWindowLongW, HWND_TOPMOST, MA_NOACTIVATE,
+                SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOOWNERZORDER, SWP_NOZORDER, SWP_SHOWWINDOW,
+                SetForegroundWindow, SetWindowPos, WM_DISPLAYCHANGE, WM_MOUSEACTIVATE,
+                WM_NCDESTROY, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
+            },
         },
     },
+    core::Owned,
 };
 
 use super::{fit, hwnd, set_style, window_dpi, window_rect, work_area};
 
+pub(crate) const COMPOSER_RADIUS: i32 = 12;
+pub(crate) const COMPOSER_LINE_HEIGHT: i32 = 22;
+pub(crate) const COMPOSER_MAX_ROWS: usize = 3;
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Kind {
-    Composer,
+    Composer { rows: usize },
     Reply,
 }
 
 impl Kind {
+    pub(crate) fn is_composer(self) -> bool {
+        matches!(self, Self::Composer { .. })
+    }
+
     pub(crate) fn size(self) -> (i32, i32) {
         match self {
-            Self::Composer => (360, 124),
+            Self::Composer { rows } => {
+                let extra = rows.clamp(1, COMPOSER_MAX_ROWS) as i32 - 1;
+                (300, 46 + extra * COMPOSER_LINE_HEIGHT)
+            }
             Self::Reply => (280, 86),
         }
     }
@@ -65,7 +81,7 @@ impl Pane {
     }
 
     pub(crate) fn focus_composer(self, cx: &mut AsyncApp) -> Result<()> {
-        debug_assert!(self.kind == Kind::Composer);
+        debug_assert!(self.kind.is_composer());
         let native = self.window.update(cx, |_, window, _| hwnd(window))??;
         let _ = unsafe { SetForegroundWindow(native) };
         Ok(())
@@ -96,14 +112,14 @@ impl Pane {
                 flags | SWP_FRAMECHANGED | SWP_SHOWWINDOW,
             )
         } else {
-            if window_rect(native)? == pos {
-                return Ok(());
-            }
             (None, flags | SWP_NOZORDER)
         };
         // The first move to another monitor can synchronously trigger GPUI's
         // DPI handler, which applies Windows' suggested rect. Reapply our fit.
-        for _ in 0..2 {
+        for attempt in 0..2 {
+            if (!show || attempt != 0) && window_rect(native)? == pos {
+                break;
+            }
             unsafe {
                 SetWindowPos(
                     native,
@@ -115,13 +131,32 @@ impl Pane {
                     flags,
                 )?;
             }
-            if window_rect(native)? == pos {
-                break;
-            }
+        }
+        if self.kind.is_composer() {
+            // The transparent corners must not intercept clicks in other apps.
+            round_composer(native)?;
         }
         self.window.update(cx, |_, window, _| window.refresh())?;
         Ok(())
     }
+}
+
+fn round_composer(hwnd: HWND) -> Result<()> {
+    let rect = window_rect(hwnd)?;
+    let (width, height) = (rect.right - rect.left, rect.bottom - rect.top);
+    let diameter = ((2 * COMPOSER_RADIUS * window_dpi(hwnd)? + 48) / 96)
+        .min(width)
+        .min(height);
+    let region = unsafe { CreateRoundRectRgn(0, 0, width, height, diameter, diameter) };
+    ensure!(!region.is_invalid(), "CreateRoundRectRgn failed");
+    let region = unsafe { Owned::new(region) };
+    ensure!(
+        unsafe { SetWindowRgn(hwnd, Some(*region), true) } != 0,
+        "SetWindowRgn failed"
+    );
+    // Windows owns the region once installed.
+    std::mem::forget(region);
+    Ok(())
 }
 
 fn anchored_rect(pet: RECT, work: RECT, (width, height): (i32, i32), dpi: i32) -> RECT {
@@ -193,14 +228,14 @@ mod tests {
     #[test]
     fn prefers_above_then_below_and_stays_inside_a_negative_monitor() {
         let work = rect(-1920, -300, 0, 780);
-        let size = Kind::Composer.size();
+        let size = Kind::Composer { rows: 1 }.size();
         assert_eq!(
             anchored_rect(rect(-300, 480, -12, 768), work, size, 144),
-            rect(-540, 282, 0, 468)
+            rect(-450, 399, 0, 468)
         );
         assert_eq!(
             anchored_rect(rect(-1920, -300, -1632, -12), work, size, 144),
-            rect(-1920, 0, -1380, 186)
+            rect(-1920, 0, -1470, 69)
         );
     }
 
@@ -212,6 +247,16 @@ mod tests {
             rect(112, 73, 392, 159)
         );
         let work = rect(800, 15, 950, 150);
-        assert_eq!(anchored_rect(work, work, Kind::Composer.size(), 144), work);
+        assert_eq!(
+            anchored_rect(work, work, Kind::Composer { rows: 3 }.size(), 144),
+            work
+        );
+    }
+
+    #[test]
+    fn composer_grows_by_one_row_up_to_three() {
+        for (rows, height) in [(0, 46), (1, 46), (2, 68), (3, 90), (4, 90)] {
+            assert_eq!(Kind::Composer { rows }.size(), (300, height));
+        }
     }
 }

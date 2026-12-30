@@ -23,17 +23,35 @@ pub(super) fn open(pet: WindowHandle<Pet>, cx: &mut AsyncApp) -> Result<()> {
         return Ok(());
     }
     if let Some(current) = current
-        && current.kind == Kind::Composer
+        && current.kind.is_composer()
         && current.focus_composer(cx).is_ok()
     {
         return Ok(());
     }
     pet.update(cx, |pet, _, cx| pet.dismiss_chat(cx))?;
+    let kind = Kind::Composer { rows: 1 };
     let window = cx.update(|cx| {
-        cx.open_window(options(Kind::Composer, cx), move |window, cx| {
+        cx.open_window(options(kind, cx), move |window, cx| {
             let composer_window = window.window_handle();
             let input = cx.new(Composer::new);
             input.update(cx, |input, cx| input.focus(window, cx));
+            let mut last_rows = 1;
+            let composer = composer_window.downcast::<Composer>().unwrap();
+            cx.observe(&input, move |input, cx| {
+                let rows = input.read(cx).visible_rows();
+                if rows == last_rows {
+                    return;
+                }
+                last_rows = rows;
+                // Native resize messages must run outside the composer update.
+                cx.spawn(async move |cx| {
+                    if let Err(error) = resize_composer(pet, composer, cx) {
+                        eprintln!("Sovpet 调整输入栏尺寸失败：{error:#}");
+                    }
+                })
+                .detach();
+            })
+            .detach();
             cx.subscribe(&input, move |_, event, cx| {
                 // A local reply doesn't need a copy of the message. Don't retain
                 // it in the task, the bubble, or a transcript.
@@ -53,10 +71,34 @@ pub(super) fn open(pet: WindowHandle<Pet>, cx: &mut AsyncApp) -> Result<()> {
         pet,
         Pane {
             window: window.into(),
-            kind: Kind::Composer,
+            kind,
         },
         cx,
     )
+}
+
+fn resize_composer(
+    pet: WindowHandle<Pet>,
+    source: WindowHandle<Composer>,
+    cx: &mut AsyncApp,
+) -> Result<()> {
+    // Reread the desired size in case another edit queued a resize already.
+    let Ok(rows) = source.read_with(cx, |composer, _| composer.visible_rows()) else {
+        return Ok(());
+    };
+    let kind = Kind::Composer { rows };
+    let pane = pet.update(cx, |pet, _, _| {
+        let pane = pet.pane.as_mut()?;
+        if pane.window != source.into() || pane.kind == kind {
+            return None;
+        }
+        pane.kind = kind;
+        Some(*pane)
+    })?;
+    if let Some(pane) = pane {
+        pane.follow(pet.into(), cx)?;
+    }
+    Ok(())
 }
 
 fn finish(
@@ -103,9 +145,9 @@ fn show(pet: WindowHandle<Pet>, pane: Pane, cx: &mut AsyncApp) -> Result<()> {
 
 fn options(kind: Kind, cx: &App) -> WindowOptions {
     let (width, height) = kind.size();
-    let title = match kind {
-        Kind::Composer => "Sovpet · 聊一聊",
-        Kind::Reply => "Sovpet · 回复",
+    let (title, background) = match kind {
+        Kind::Composer { .. } => ("Sovpet · 聊一聊", WindowBackgroundAppearance::Transparent),
+        Kind::Reply => ("Sovpet · 回复", WindowBackgroundAppearance::Opaque),
     };
     WindowOptions {
         window_bounds: Some(WindowBounds::centered(
@@ -114,11 +156,13 @@ fn options(kind: Kind, cx: &App) -> WindowOptions {
         )),
         titlebar: Some(TitlebarOptions {
             title: Some(title.into()),
-            appears_transparent: true,
+            // The composer is already borderless via WS_POPUP. GPUI's custom
+            // titlebar mode would inset its client area by invisible frame space.
+            appears_transparent: !kind.is_composer(),
             ..Default::default()
         }),
         kind: WindowKind::PopUp,
-        window_background: WindowBackgroundAppearance::Opaque,
+        window_background: background,
         is_resizable: false,
         is_minimizable: false,
         is_movable: false,
@@ -181,16 +225,24 @@ mod tests {
 
     use anyhow::ensure;
     use gpui::Timer;
-    use windows::Win32::{
-        Foundation::{HWND, LPARAM, WPARAM},
-        UI::WindowsAndMessaging::{
-            GWL_EXSTYLE, GetForegroundWindow, GetWindowLongW, MA_NOACTIVATE, SendMessageW, WM_CHAR,
-            WM_KEYDOWN, WM_MOUSEACTIVATE, WM_WTSSESSION_CHANGE, WS_EX_NOACTIVATE, WTS_SESSION_LOCK,
-            WTS_SESSION_UNLOCK,
+    use windows::{
+        Win32::{
+            Foundation::{HWND, LPARAM, RECT, WPARAM},
+            Graphics::Gdi::{CreateRectRgn, GetWindowRgn, PtInRegion, RGN_ERROR},
+            UI::{
+                HiDpi::GetDpiForWindow,
+                WindowsAndMessaging::{
+                    GWL_EXSTYLE, GetClientRect, GetForegroundWindow, GetWindowLongW, MA_NOACTIVATE,
+                    SendMessageW, WM_CHAR, WM_KEYDOWN, WM_MOUSEACTIVATE, WM_WTSSESSION_CHANGE,
+                    WS_EX_NOACTIVATE, WTS_SESSION_LOCK, WTS_SESSION_UNLOCK,
+                },
+            },
         },
+        core::Owned,
     };
 
     use super::*;
+    use crate::desktop::chat_input::Edit;
 
     #[test]
     #[ignore = "opens real chat windows; requires an unlocked desktop and Explorer tray"]
@@ -237,6 +289,37 @@ mod tests {
         handle.update(cx, |_, window, _| crate::platform::hwnd(window))?
     }
 
+    fn composer_bounds(hwnd: HWND, rows: usize) -> Result<RECT> {
+        let mut rect = RECT::default();
+        unsafe { GetClientRect(hwnd, &mut rect)? };
+        let dpi = unsafe { GetDpiForWindow(hwnd) } as i32;
+        let (width, height) = Kind::Composer { rows }.size();
+        let physical = |logical| (logical * dpi + 48) / 96;
+        ensure!(
+            rect.right == physical(width) && rect.bottom == physical(height),
+            "composer client area {}×{}; expected {}×{} for {rows} row(s) at {dpi} DPI",
+            rect.right,
+            rect.bottom,
+            physical(width),
+            physical(height),
+        );
+        Ok(rect)
+    }
+
+    fn check_composer_corners(hwnd: HWND, rect: RECT) -> Result<()> {
+        let region = unsafe { CreateRectRgn(0, 0, 0, 0) };
+        ensure!(!region.is_invalid(), "cannot allocate a test region");
+        let region = unsafe { Owned::new(region) };
+        ensure!(unsafe { GetWindowRgn(hwnd, *region) } != RGN_ERROR);
+        ensure!(unsafe { PtInRegion(*region, rect.right / 2, rect.bottom / 2) }.as_bool());
+        for x in [0, rect.right - 1] {
+            for y in [0, rect.bottom - 1] {
+                ensure!(!unsafe { PtInRegion(*region, x, y) }.as_bool());
+            }
+        }
+        Ok(())
+    }
+
     async fn exercise(pet: WindowHandle<Pet>, cx: &mut AsyncApp) -> Result<()> {
         let pane = |cx: &AsyncApp| pet.read_with(cx, |pet, _| pet.pane).ok().flatten();
         wait_for(cx, "unlocked, visible pet", |cx| {
@@ -246,7 +329,7 @@ mod tests {
         .await?;
         open(pet, cx)?;
         let input = pane(cx)
-            .filter(|pane| pane.kind == Kind::Composer)
+            .filter(|pane| pane.kind.is_composer())
             .expect("input window");
         open(pet, cx)?;
         ensure!(
@@ -254,8 +337,42 @@ mod tests {
             "opening chat twice replaced the composer"
         );
         let input_hwnd = native(input.window, cx)?;
+        check_composer_corners(input_hwnd, composer_bounds(input_hwnd, 1)?)?;
         // Talk only to windows owned by this test. WM_CHAR exercises text delivery,
         // not an actual IME; candidate selection is a separate manual check.
+        unsafe {
+            SendMessageW(
+                input_hwnd,
+                WM_CHAR,
+                Some(WPARAM('你' as usize)),
+                Some(LPARAM(1)),
+            );
+        }
+        for rows in [2, 3, 3] {
+            // Exercise the Ctrl+Enter action without changing global keyboard state.
+            input.window.update(cx, |_, window, cx| {
+                window.dispatch_action(Box::new(Edit::NewLine), cx);
+            })?;
+            wait_for(cx, "composer row height", |_| {
+                composer_bounds(input_hwnd, rows).is_ok()
+            })
+            .await?;
+        }
+        check_composer_corners(input_hwnd, composer_bounds(input_hwnd, 3)?)?;
+        for rows in [3, 2, 1] {
+            unsafe {
+                SendMessageW(
+                    input_hwnd,
+                    WM_KEYDOWN,
+                    Some(WPARAM(0x08)),
+                    Some(LPARAM(0x000e0001)),
+                );
+            }
+            wait_for(cx, "composer shrinks after deletion", |_| {
+                composer_bounds(input_hwnd, rows).is_ok()
+            })
+            .await?;
+        }
         unsafe {
             SendMessageW(
                 input_hwnd,

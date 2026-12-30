@@ -7,21 +7,26 @@ use gpui::{
     App, Bounds, ClipboardItem, ContentMask, Context, CursorStyle, Element, ElementId,
     ElementInputHandler, Entity, EntityInputHandler, EventEmitter, FocusHandle, GlobalElementId,
     InspectorElementId, KeyBinding, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent, Pixels,
-    Point, ShapedLine, Style, TextRun, UTF16Selection, Window, div, fill, point, prelude::*, px,
-    relative, rgb, size,
+    Point, ScrollWheelEvent, ShapedLine, Style, TextRun, UTF16Selection, Window, div, fill, point,
+    prelude::*, px, relative, rgb, size,
 };
+
+use crate::platform::chat::{COMPOSER_LINE_HEIGHT, COMPOSER_MAX_ROWS};
 
 const KEY_CONTEXT: &str = "SovpetChatComposer";
 const LIMIT: usize = 256;
-const LINE_HEIGHT: f32 = 22.;
+const LINE_HEIGHT: f32 = COMPOSER_LINE_HEIGHT as f32;
 
 #[derive(Clone, PartialEq, gpui::Action)]
 #[action(namespace = sovpet_chat, no_json, no_register)]
-enum Edit {
+pub(super) enum Edit {
     Send,
+    NewLine,
     Cancel,
     Left(bool),
     Right(bool),
+    Up(bool),
+    Down(bool),
     Home(bool),
     End(bool),
     Backspace,
@@ -36,11 +41,16 @@ pub(super) fn bind_keys(cx: &mut App) {
     cx.bind_keys(
         [
             ("enter", Edit::Send),
+            ("ctrl-enter", Edit::NewLine),
             ("escape", Edit::Cancel),
             ("left", Edit::Left(false)),
             ("right", Edit::Right(false)),
             ("shift-left", Edit::Left(true)),
             ("shift-right", Edit::Right(true)),
+            ("up", Edit::Up(false)),
+            ("down", Edit::Down(false)),
+            ("shift-up", Edit::Up(true)),
+            ("shift-down", Edit::Down(true)),
             ("home", Edit::Home(false)),
             ("end", Edit::End(false)),
             ("shift-home", Edit::Home(true)),
@@ -71,7 +81,9 @@ pub(super) struct Composer {
     before_mark: Option<(String, usize, usize)>,
     over_limit: bool,
     dragging: bool,
-    layout: Option<LineGeometry>,
+    layout: Option<EditorGeometry>,
+    preferred_x: Option<Pixels>,
+    wheel_y: Option<Pixels>,
 }
 
 impl EventEmitter<ComposerEvent> for Composer {}
@@ -88,6 +100,8 @@ impl Composer {
             over_limit: false,
             dragging: false,
             layout: None,
+            preferred_x: None,
+            wheel_y: None,
         }
     }
 
@@ -95,11 +109,17 @@ impl Composer {
         self.focus.focus(window);
     }
 
+    pub(super) fn visible_rows(&self) -> usize {
+        logical_lines(&self.text).take(COMPOSER_MAX_ROWS).count()
+    }
+
     fn selection(&self) -> Range<usize> {
         self.anchor.min(self.caret)..self.anchor.max(self.caret)
     }
 
     fn move_caret(&mut self, index: usize, extend: bool) {
+        self.preferred_x = None;
+        self.wheel_y = None;
         self.caret = index;
         if !extend {
             self.anchor = index;
@@ -112,19 +132,31 @@ impl Composer {
             cx.propagate();
             return;
         }
+        self.wheel_y = None;
         let selection = self.selection();
         match *action {
             Edit::Send => self.send(cx),
+            Edit::NewLine => self.commit(selection, "\n"),
             Edit::Cancel => self.cancel(cx),
             Edit::Left(false) if !selection.is_empty() => self.move_caret(selection.start, false),
             Edit::Right(false) if !selection.is_empty() => self.move_caret(selection.end, false),
             Edit::Left(extend) => self.move_caret(self.previous_scalar(), extend),
             Edit::Right(extend) => self.move_caret(self.next_scalar(), extend),
-            Edit::Home(extend) => self.move_caret(0, extend),
-            Edit::End(extend) => self.move_caret(self.text.len(), extend),
+            Edit::Up(extend) => self.move_vertical(-1, extend),
+            Edit::Down(extend) => self.move_vertical(1, extend),
+            Edit::Home(extend) => {
+                let start = self.text[..self.caret].rfind('\n').map_or(0, |i| i + 1);
+                self.move_caret(start, extend);
+            }
+            Edit::End(extend) => {
+                let end = self.text[self.caret..]
+                    .find('\n')
+                    .map_or(self.text.len(), |i| self.caret + i);
+                self.move_caret(end, extend);
+            }
             Edit::SelectAll => {
                 self.anchor = 0;
-                self.caret = self.text.len();
+                self.move_caret(self.text.len(), true);
             }
             Edit::Backspace | Edit::Delete => {
                 let range = if !selection.is_empty() {
@@ -207,13 +239,46 @@ impl Composer {
         }
     }
 
+    fn wheel(&mut self, event: &ScrollWheelEvent, _: &mut Window, cx: &mut Context<Self>) {
+        let Some(layout) = self.layout.as_ref().filter(|_| self.marked.is_none()) else {
+            return;
+        };
+        let max = layout.rows.len().saturating_sub(COMPOSER_MAX_ROWS);
+        let delta = event.delta.pixel_delta(px(LINE_HEIGHT)).y;
+        if max > 0 && delta != px(0.) {
+            let y = self
+                .wheel_y
+                .unwrap_or(px(layout.first as f32 * LINE_HEIGHT));
+            self.wheel_y = Some((y - delta).clamp(px(0.), px(max as f32 * LINE_HEIGHT)));
+            cx.notify();
+        }
+    }
+
     fn mouse_index(&self, position: Point<Pixels>) -> Option<usize> {
         let layout = self.layout.as_ref()?;
-        if self.text.is_empty() {
-            return Some(0);
-        }
-        (layout.line.text.as_ref() == self.text)
-            .then(|| self.text.floor_char_boundary(layout.index_at(position.x)))
+        (layout.text == self.text).then(|| layout.index_at(position))
+    }
+
+    fn move_vertical(&mut self, direction: isize, extend: bool) {
+        let Some(layout) = self
+            .layout
+            .as_ref()
+            .filter(|layout| layout.text == self.text)
+        else {
+            return;
+        };
+        let row = layout.row_at(self.caret);
+        let Some(target) = row
+            .checked_add_signed(direction)
+            .and_then(|row| layout.rows.get(row))
+        else {
+            return;
+        };
+        let x = self
+            .preferred_x
+            .unwrap_or_else(|| layout.rows[row].x(self.caret));
+        self.move_caret(target.index_at(x), extend);
+        self.preferred_x = Some(x);
     }
 
     fn target(&self, range_utf16: Option<Range<usize>>) -> Range<usize> {
@@ -224,7 +289,8 @@ impl Composer {
     }
 
     fn commit(&mut self, range: Range<usize>, text: &str) {
-        let text = single_line(text, false);
+        self.wheel_y = None;
+        let text = normalize(text, false);
         self.over_limit = !fits(&self.text, &range, &text);
         let cancelling_mark = text.is_empty() && self.marked.as_ref() == Some(&range);
         if self.over_limit || cancelling_mark {
@@ -248,25 +314,37 @@ impl Composer {
 }
 
 fn sendable(text: &str) -> Option<&str> {
-    let text = text.trim();
-    (!text.is_empty()).then_some(text)
+    (!text.trim().is_empty())
+        .then(|| text.trim_matches(|ch: char| ch != '\n' && ch.is_whitespace()))
 }
 
-fn single_line(text: &str, preserve_offsets: bool) -> String {
+fn logical_lines(text: &str) -> impl Iterator<Item = Range<usize>> + '_ {
+    text.split('\n').scan(0, |start, line| {
+        let range = *start..*start + line.len();
+        *start = range.end + 1;
+        Some(range)
+    })
+}
+
+fn normalize(text: &str, preserve_offsets: bool) -> String {
     let mut chars = text.chars().peekable();
     let mut line = String::new();
     while let Some(ch) = chars.next() {
         if !preserve_offsets && ch == '\r' && chars.peek() == Some(&'\n') {
             chars.next();
         }
-        // These substitutions are all one UTF-16 unit, so marked-text offsets stay valid.
-        line.push(
-            if ch.is_control() || matches!(ch, '\u{2028}' | '\u{2029}') {
-                ' '
-            } else {
-                ch
-            },
-        );
+        // Preedit is inline and substitutes one UTF-16 unit per control.
+        line.push(match ch {
+            '\n' | '\r' | '\u{2028}' | '\u{2029}' => {
+                if preserve_offsets {
+                    ' '
+                } else {
+                    '\n'
+                }
+            }
+            ch if ch.is_control() => ' ',
+            ch => ch,
+        });
     }
     line
 }
@@ -381,7 +459,9 @@ impl EntityInputHandler for Composer {
         }
         self.over_limit = false;
         // Let the IME keep its entire preedit, even if the eventual commit will not fit.
-        let text = single_line(text, true);
+        let text = normalize(text, true);
+        self.preferred_x = None;
+        self.wheel_y = None;
         let start = replaced.start;
         let end = start + text.len();
         let selection =
@@ -407,12 +487,23 @@ impl EntityInputHandler for Composer {
         // GPUI Windows uses this in client coordinates and applies its own DPI scaling.
         let range = from_utf16(&self.text, range_utf16);
         let layout = self.layout.as_ref()?;
-        let x =
-            |index| (bounds.left() + layout.local_x(index)).clamp(bounds.left(), bounds.right());
-        let (first, last) = (x(range.start), x(range.end));
+        if layout.text != self.text {
+            return Some(bounds);
+        }
+        let row = layout.row_at(range.start);
+        let x = |index| {
+            layout
+                .screen_x(row, index)
+                .clamp(bounds.left(), bounds.right())
+        };
+        let first = x(range.start);
+        let last = x(range.end);
+        let top = layout
+            .top(row)
+            .clamp(bounds.top(), bounds.bottom() - px(LINE_HEIGHT));
         Some(Bounds::from_corners(
-            point(first.min(last), bounds.top()),
-            point(first.max(last), bounds.bottom()),
+            point(first.min(last), top),
+            point(first.max(last), top + px(LINE_HEIGHT)),
         ))
     }
 
@@ -428,25 +519,61 @@ impl EntityInputHandler for Composer {
     }
 }
 
-struct LineGeometry {
+struct Row {
+    range: Range<usize>,
     line: ShapedLine,
-    bounds: Bounds<Pixels>,
-    scroll: Pixels,
-    placeholder: bool,
 }
 
-impl LineGeometry {
-    fn local_x(&self, index: usize) -> Pixels {
-        if self.placeholder {
-            px(0.)
-        } else {
-            self.line.x_for_index(index) - self.scroll
-        }
+impl Row {
+    fn x(&self, index: usize) -> Pixels {
+        self.line
+            .x_for_index(index.clamp(self.range.start, self.range.end) - self.range.start)
     }
 
     fn index_at(&self, x: Pixels) -> usize {
-        self.line
-            .closest_index_for_x(x - self.bounds.left() + self.scroll)
+        self.range.start
+            + self
+                .line
+                .text
+                .floor_char_boundary(self.line.closest_index_for_x(x).min(self.range.len()))
+    }
+}
+
+struct EditorGeometry {
+    text: String,
+    rows: Vec<Row>,
+    bounds: Bounds<Pixels>,
+    first: usize,
+    active: usize,
+    scroll_x: Pixels,
+}
+
+impl EditorGeometry {
+    fn row_at(&self, index: usize) -> usize {
+        self.rows.partition_point(|row| row.range.start <= index) - 1
+    }
+
+    fn top(&self, row: usize) -> Pixels {
+        self.bounds.top() + px((row as f32 - self.first as f32) * LINE_HEIGHT)
+    }
+
+    fn scroll(&self, row: usize) -> Pixels {
+        if row == self.active {
+            self.scroll_x
+        } else {
+            px(0.)
+        }
+    }
+
+    fn screen_x(&self, row: usize, index: usize) -> Pixels {
+        self.bounds.left() + self.rows[row].x(index) - self.scroll(row)
+    }
+
+    fn index_at(&self, position: Point<Pixels>) -> usize {
+        let count = self.rows.len().min(COMPOSER_MAX_ROWS);
+        let offset = (f32::from(position.y - self.bounds.top()) / LINE_HEIGHT) as usize;
+        let row = self.first + offset.min(count - 1);
+        self.rows[row].index_at(position.x - self.bounds.left() + self.scroll(row))
     }
 }
 
@@ -462,7 +589,7 @@ impl IntoElement for EditorLine {
 
 impl Element for EditorLine {
     type RequestLayoutState = ();
-    type PrepaintState = Option<LineGeometry>;
+    type PrepaintState = Option<EditorGeometry>;
 
     fn id(&self) -> Option<ElementId> {
         None
@@ -481,7 +608,7 @@ impl Element for EditorLine {
     ) -> (LayoutId, ()) {
         let mut style = Style::default();
         style.size.width = relative(1.).into();
-        style.size.height = px(LINE_HEIGHT).into();
+        style.size.height = px(LINE_HEIGHT * self.0.read(cx).visible_rows() as f32).into();
         (window.request_layout(style, [], cx), ())
     }
 
@@ -496,43 +623,60 @@ impl Element for EditorLine {
     ) -> Self::PrepaintState {
         let editor = self.0.read(cx);
         let placeholder = editor.text.is_empty();
-        let text = if placeholder {
-            "说点什么…"
-        } else {
-            &editor.text
-        };
-        let line = window.text_system().shape_line(
-            text.to_owned().into(),
-            px(15.),
-            &[TextRun {
-                len: text.len(),
-                font: window.text_style().font(),
-                color: rgb(if placeholder { 0x697568 } else { 0x202d24 }).into(),
-                background_color: None,
-                underline: None,
-                strikethrough: None,
-            }],
-            None,
-        );
-        let caret = if placeholder {
-            px(0.)
-        } else {
-            line.x_for_index(editor.caret)
-        };
-        let visible = (bounds.size.width - px(2.)).max(px(0.));
-        let previous = editor
-            .layout
-            .as_ref()
-            .map_or(px(0.), |layout| layout.scroll);
-        let scroll = previous
-            .min((line.width - visible).max(px(0.)))
-            .clamp((caret - visible).max(px(0.)), caret);
-        Some(LineGeometry {
-            line,
+        let font = window.text_style().font();
+        let rows = logical_lines(&editor.text)
+            .map(|range| {
+                let text = if placeholder {
+                    "输入点什么…"
+                } else {
+                    &editor.text[range.clone()]
+                };
+                let line = window.text_system().shape_line(
+                    text.to_owned().into(),
+                    px(15.),
+                    &[TextRun {
+                        len: text.len(),
+                        font: font.clone(),
+                        color: rgb(if placeholder { 0xc2c8d1 } else { 0xf3f6f5 }).into(),
+                        background_color: None,
+                        underline: None,
+                        strikethrough: None,
+                    }],
+                    None,
+                );
+                Row { range, line }
+            })
+            .collect();
+        let mut layout = EditorGeometry {
+            text: editor.text.clone(),
+            rows,
             bounds,
-            scroll,
-            placeholder,
-        })
+            first: 0,
+            active: 0,
+            scroll_x: px(0.),
+        };
+        let active = layout.row_at(editor.caret);
+        let count = editor.visible_rows();
+        let previous = editor.layout.as_ref();
+        layout.first = previous.map_or(0, |old| old.first).clamp(
+            (active + 1).saturating_sub(count),
+            active.min(layout.rows.len() - count),
+        );
+        if let Some(y) = editor.wheel_y {
+            layout.first =
+                ((f32::from(y) / LINE_HEIGHT).round() as usize).min(layout.rows.len() - count);
+        }
+        layout.active = active;
+        let row = &layout.rows[active];
+        let caret = row.x(editor.caret);
+        let available = (bounds.size.width - px(2.)).max(px(0.));
+        let previous_x = previous
+            .filter(|old| old.active == active)
+            .map_or(px(0.), |old| old.scroll_x);
+        layout.scroll_x = previous_x
+            .min((row.line.width - available).max(px(0.)))
+            .clamp((caret - available).max(px(0.)), caret);
+        Some(layout)
     }
 
     fn paint(
@@ -555,42 +699,63 @@ impl Element for EditorLine {
         let caret = editor.caret;
         window.handle_input(&focus, ElementInputHandler::new(bounds, self.0.clone()), cx);
 
-        let x = |index| bounds.left() + layout.local_x(index);
         window.with_content_mask(Some(ContentMask { bounds }), |window| {
-            if !selection.is_empty() {
-                let (a, b) = (x(selection.start), x(selection.end));
-                window.paint_quad(fill(
-                    Bounds::from_corners(
-                        point(a.min(b), bounds.top() + px(2.)),
-                        point(a.max(b), bounds.bottom() - px(2.)),
-                    ),
-                    rgb(0xcce8d5),
-                ));
-            }
-            let _ = layout.line.paint(
-                point(bounds.left() - layout.scroll, bounds.top()),
-                px(LINE_HEIGHT),
-                window,
-                cx,
-            );
-            if let Some(range) = marked {
-                let (a, b) = (x(range.start), x(range.end));
-                window.paint_quad(fill(
-                    Bounds::new(
-                        point(a.min(b), bounds.bottom() - px(2.)),
-                        size((a - b).abs(), px(1.)),
-                    ),
-                    rgb(0x276348),
-                ));
-            }
-            if selection.is_empty() && focus.is_focused(window) {
-                window.paint_quad(fill(
-                    Bounds::new(
-                        point(x(caret), bounds.top() + px(3.)),
-                        size(px(1.), px(16.)),
-                    ),
-                    rgb(0x276348),
-                ));
+            let end = (layout.first + COMPOSER_MAX_ROWS).min(layout.rows.len());
+            for index in layout.first..end {
+                let row = &layout.rows[index];
+                let top = layout.top(index);
+                let x = |offset| layout.screen_x(index, offset);
+                let line_end = layout
+                    .rows
+                    .get(index + 1)
+                    .map_or(row.range.end, |next| next.range.start);
+                if !selection.is_empty()
+                    && selection.start < line_end
+                    && selection.end > row.range.start
+                {
+                    let (a, b) = (x(selection.start), x(selection.end));
+                    // Give a selected newline a visible cell even on an empty row.
+                    let newline = if selection.end >= line_end && line_end > row.range.end {
+                        px(5.)
+                    } else {
+                        px(0.)
+                    };
+                    window.paint_quad(fill(
+                        Bounds::from_corners(
+                            point(a.min(b), top + px(2.)),
+                            point(a.max(b) + newline, top + px(LINE_HEIGHT - 2.)),
+                        ),
+                        rgb(0x395c54),
+                    ));
+                }
+                let _ = row.line.paint(
+                    point(bounds.left() - layout.scroll(index), top),
+                    px(LINE_HEIGHT),
+                    window,
+                    cx,
+                );
+                if let Some(range) = &marked
+                    && range.start < row.range.end
+                    && range.end > row.range.start
+                {
+                    let (a, b) = (x(range.start), x(range.end));
+                    window.paint_quad(fill(
+                        Bounds::new(
+                            point(a.min(b), top + px(LINE_HEIGHT - 2.)),
+                            size((a - b).abs(), px(1.)),
+                        ),
+                        rgb(0xa1d8c3),
+                    ));
+                }
+                if index == layout.active && selection.is_empty() && focus.is_focused(window) {
+                    window.paint_quad(fill(
+                        Bounds::new(
+                            point(x(caret), top + px(3.)),
+                            size(px(1.), px(LINE_HEIGHT - 6.)),
+                        ),
+                        rgb(0xe6f5ee),
+                    ));
+                }
             }
         });
         self.0.update(cx, |editor, _| editor.layout = Some(layout));
@@ -598,113 +763,40 @@ impl Element for EditorLine {
 }
 
 impl Render for Composer {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let composing = self.marked.is_some();
-        let can_send = !composing && sendable(&self.text).is_some();
-        let (status, status_color) = if composing {
-            ("正在选字…", 0x276348)
-        } else if self.over_limit {
-            ("最多 256 个字符", 0x994518)
-        } else {
-            ("Enter 发送 · Esc 取消", 0x687568)
-        };
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         div()
+            .relative()
             .key_context(KEY_CONTEXT)
             .track_focus(&self.focus)
             .on_action(cx.listener(Self::edit))
             .size_full()
             .flex()
-            .flex_col()
-            .justify_center()
+            .items_center()
             .gap(px(8.))
-            .px(px(12.))
-            .bg(rgb(0xf5f8f4))
-            .text_color(rgb(0x202d24))
-            .child(
-                div()
-                    .text_size(px(13.))
-                    .line_height(px(16.))
-                    .child("和桌宠说句话"),
+            .px(px(14.))
+            .cursor(CursorStyle::IBeam)
+            .on_mouse_down(MouseButton::Left, cx.listener(Self::mouse_down))
+            .on_mouse_move(cx.listener(Self::mouse_move))
+            .on_scroll_wheel(cx.listener(Self::wheel))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _, _, _| this.dragging = false),
             )
-            .child(
-                div()
-                    .w_full()
-                    .h(px(34.))
-                    .flex()
-                    .items_center()
-                    .px(px(8.))
-                    .rounded(px(6.))
-                    .border_1()
-                    .border_color(rgb(if self.focus.is_focused(window) {
-                        0x54876a
-                    } else {
-                        0xc5cfc4
-                    }))
-                    .bg(rgb(0xffffff))
-                    .cursor(CursorStyle::IBeam)
-                    .on_mouse_down(MouseButton::Left, cx.listener(Self::mouse_down))
-                    .on_mouse_move(cx.listener(Self::mouse_move))
-                    .on_mouse_up(
-                        MouseButton::Left,
-                        cx.listener(|this, _, _, _| this.dragging = false),
-                    )
-                    .on_mouse_up_out(
-                        MouseButton::Left,
-                        cx.listener(|this, _, _, _| this.dragging = false),
-                    )
-                    .child(EditorLine(cx.entity())),
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|this, _, _, _| this.dragging = false),
             )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .child(
-                        div()
-                            .text_size(px(11.))
-                            .text_color(rgb(status_color))
-                            .child(status),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .gap(px(6.))
-                            .child(
-                                div()
-                                    .id("sovpet-chat-cancel")
-                                    .h(px(28.))
-                                    .px(px(12.))
-                                    .flex()
-                                    .items_center()
-                                    .rounded(px(5.))
-                                    .text_size(px(13.))
-                                    .text_color(rgb(if composing { 0x788678 } else { 0x314437 }))
-                                    .bg(rgb(0xe7eee6))
-                                    .when(!composing, |button| {
-                                        button.cursor_pointer().hover(|s| s.bg(rgb(0xdce9de)))
-                                    })
-                                    .on_click(cx.listener(|this, _, _, cx| this.cancel(cx)))
-                                    .child("取消"),
-                            )
-                            .child(
-                                div()
-                                    .id("sovpet-chat-send")
-                                    .h(px(28.))
-                                    .px(px(12.))
-                                    .flex()
-                                    .items_center()
-                                    .rounded(px(5.))
-                                    .text_size(px(13.))
-                                    .text_color(rgb(if can_send { 0xffffff } else { 0x586d5d }))
-                                    .bg(rgb(if can_send { 0x276348 } else { 0xdce9de }))
-                                    .when(can_send, |button| {
-                                        button.cursor_pointer().hover(|s| s.bg(rgb(0x1e513a)))
-                                    })
-                                    .on_click(cx.listener(|this, _, _, cx| this.send(cx)))
-                                    .child("发送"),
-                            ),
-                    ),
-            )
+            .child(super::chat_frame::background(self.over_limit))
+            .child(div().flex_1().min_w(px(0.)).child(EditorLine(cx.entity())))
+            .when(self.over_limit, |root| {
+                root.child(
+                    div()
+                        .flex_shrink_0()
+                        .text_size(px(11.))
+                        .text_color(rgb(0xffbcab))
+                        .child("最多 256 字"),
+                )
+            })
     }
 }
 
@@ -725,11 +817,12 @@ mod tests {
     #[test]
     fn line_breaks_and_controls_are_normalized() {
         assert_eq!(
-            single_line("你\r\n好\t😀\u{2028}a\u{2029}b\0", false),
-            "你 好 😀 a b "
+            normalize("你\r\n好\t😀\u{2028}a\u{2029}b\0", false),
+            "你\n好 😀\na\nb "
         );
         let preedit = "😀\r\n词";
-        let normalized = single_line(preedit, true);
+        let normalized = normalize(preedit, true);
+        assert_eq!(normalized, "😀  词");
         assert_eq!(
             preedit.encode_utf16().count(),
             normalized.encode_utf16().count()
@@ -738,9 +831,20 @@ mod tests {
     }
 
     #[test]
+    fn logical_rows_include_empty_and_trailing_lines() {
+        let text = "猫\n\n😀\n";
+        let lines: Vec<_> = logical_lines(text).map(|range| &text[range]).collect();
+        assert_eq!(lines, ["猫", "", "😀", ""]);
+        assert_eq!(logical_lines("").count(), 1);
+        assert_eq!(logical_lines(text).take(COMPOSER_MAX_ROWS).count(), 3);
+    }
+
+    #[test]
     fn whitespace_does_not_send_and_limit_counts_scalars_not_bytes() {
         assert_eq!(sendable(" \t\u{3000}"), None);
         assert_eq!(sendable(" 你好 😀 "), Some("你好 😀"));
+        assert_eq!(sendable(" \n你好\n 😀\n "), Some("\n你好\n 😀\n"));
+        assert_eq!(sendable("\n \n"), None);
         let body = "猫".repeat(LIMIT);
         assert!(!fits(&body, &(0..0), "😀"));
         assert!(fits(&body, &(0..3), "😀"));

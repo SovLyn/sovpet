@@ -3,6 +3,7 @@
 
 mod breath;
 mod chat;
+mod chat_frame;
 mod chat_input;
 #[cfg(test)]
 mod manual_lock;
