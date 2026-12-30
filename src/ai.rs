@@ -18,6 +18,9 @@ use serde_json::{Value, json};
 
 pub(crate) const INPUT_LIMIT: usize = 2_000;
 const ENDPOINT: &str = "https://api.deepseek.com/chat/completions";
+const DEFAULT_SYSTEM_PROMPT: &str = "你是住在桌面上的小伙伴。像朋友一样接话，语气温暖，偶尔俏皮。\
+    对方倾诉时别急着给建议，提问时直接回答。默认用一两句纯文本回复。\
+    别假装看得到屏幕、记得之前的对话或能操作电脑。";
 const TIMEOUT: Duration = Duration::from_secs(30);
 const RESPONSE_LIMIT: usize = 64 * 1024;
 const NETWORK_ERROR: &str = "暂时连不上 DeepSeek。";
@@ -113,7 +116,10 @@ fn build_request(client: &Client, key: &str, message: &str) -> Result<Request, &
     }
     let body = json!({
         "model": "deepseek-flash",
-        "messages": [{"role": "user", "content": message}],
+        "messages": [
+            {"role": "system", "content": DEFAULT_SYSTEM_PROMPT},
+            {"role": "user", "content": message},
+        ],
         "thinking": {"type": "disabled"},
         "stream": false,
         "max_tokens": 256,

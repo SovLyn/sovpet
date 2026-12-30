@@ -57,7 +57,11 @@ fn one_bounded_non_thinking_turn_with_sensitive_auth() {
         serde_json::from_slice::<Value>(body).unwrap(),
         json!({
             "model": "deepseek-flash", "stream": false, "thinking": {"type": "disabled"},
-            "max_tokens": 256, "messages": [{"role": "user", "content": message}],
+            "max_tokens": 256,
+            "messages": [
+                {"role": "system", "content": DEFAULT_SYSTEM_PROMPT},
+                {"role": "user", "content": message},
+            ],
         })
     );
     assert!(build_request(&client, "dummy", " \n").is_err());
@@ -98,10 +102,12 @@ fn loopback(
         }
         let mut body = vec![0; length.unwrap()];
         reader.read_exact(&mut body).unwrap();
-        assert_eq!(
-            serde_json::from_slice::<Value>(&body).unwrap()["messages"][0]["content"],
-            "本机测试"
-        );
+        let data = serde_json::from_slice::<Value>(&body).unwrap();
+        let messages = data["messages"].as_array().unwrap();
+        assert_eq!(messages.len(), 2);
+        assert_eq!(messages[0]["role"], "system");
+        assert!(!messages[0]["content"].as_str().unwrap().trim().is_empty());
+        assert_eq!(messages[1], json!({"role": "user", "content": "本机测试"}));
         serve(stream, cancel);
     });
     let result = execute(&tx, client, request, timeout);

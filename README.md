@@ -63,7 +63,7 @@ cargo run --locked -- --skin assets/snowcap
 
 ### 启用 DeepSeek（可选）
 
-不配置时保留本地固定回复。启用后，每次发送都会把本次输入发给 DeepSeek 官方 API，**可能产生费用**。不附带历史记录、截图或皮肤信息。
+不配置时保留本地固定回复。启用后，每次发送都会把内置引导提示词和本次输入发给 DeepSeek 官方 API，**可能产生费用**。提示词引导桌宠像朋友一样用一两句纯文本接话，暂不可自定义。不附带历史记录、截图或皮肤信息。
 
 1. 打开 Windows「控制面板 → 凭据管理器 → Windows 凭据 → 添加普通凭据」。地址填 `Sovpet/DeepSeek`，用户名可填 `Sovpet`，密码填自己的 API Key（不加 `Bearer ` 前缀）。不要把密钥发到聊天里或写进 TOML。
 2. 在资源管理器打开 `%LOCALAPPDATA%`，创建 `Sovpet` 文件夹和 UTF-8 文件 `config.toml`，内容只有一行：
