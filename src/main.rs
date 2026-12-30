@@ -4,6 +4,8 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 #[cfg(windows)]
+mod ai;
+#[cfg(windows)]
 mod desktop;
 #[cfg(windows)]
 mod platform;
@@ -42,8 +44,9 @@ fn main() -> std::process::ExitCode {
             return std::process::ExitCode::FAILURE;
         }
     };
+    let mode = ai::Mode::load();
     gpui::Application::new().run(move |cx| {
-        if let Err(error) = desktop::open(cx, skin) {
+        if let Err(error) = desktop::open(cx, skin, mode) {
             platform::report_error(&format!("Sovpet 启动失败：{error:#}"));
             cx.quit();
         }

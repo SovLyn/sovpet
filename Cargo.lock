@@ -4339,15 +4339,19 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "async-channel 2.5.0",
+ "futures-lite 2.7.0",
  "gpui",
  "image",
  "png 0.18.1",
  "raw-window-handle",
  "serde",
+ "serde_json",
  "tempfile",
+ "tokio",
  "toml 1.2.3+spec-1.1.0",
  "tray-icon",
  "windows",
+ "zed-reqwest",
 ]
 
 [[package]]

@@ -1,24 +1,34 @@
 // SPDX-License-Identifier: LicenseRef-MITNC-1.1
 // Rights-Reserved: TDM reserved under EU 2019/790 Art. 4(3), subject to LICENSE
 
-//! One local turn at a time; chat surfaces are subordinate to the pet window.
+//! One turn at a time; the reply window owns any in-flight request.
 
 use anyhow::Result;
 use gpui::{
-    AnyWindowHandle, App, AsyncApp, Context, FocusHandle, TitlebarOptions, Window,
-    WindowBackgroundAppearance, WindowBounds, WindowHandle, WindowKind, WindowOptions, prelude::*,
-    px, rgb, rgba, size,
+    AnyWindowHandle, App, AsyncApp, Context, FocusHandle, SharedString, Task, TitlebarOptions,
+    Window, WindowBackgroundAppearance, WindowBounds, WindowHandle, WindowKind, WindowOptions,
+    prelude::*, px, rgb, rgba, size,
 };
 
 use super::{
     Pet, chat_frame,
     chat_input::{Composer, ComposerEvent},
 };
-use crate::platform::chat::{Kind, Pane};
+use crate::{
+    ai::{self, Mode},
+    platform::chat::{CHAT_LINE_HEIGHT, Kind, Pane},
+};
+
+const REPLY_FONT: f32 = 15.;
+const REPLY_PADDING: f32 = 14.;
 
 pub(super) fn open(pet: WindowHandle<Pet>, cx: &mut AsyncApp) -> Result<()> {
-    let (available, current) = pet.read_with(cx, |pet, _| {
-        (pet.motion.visible && pet.motion.unlocked, pet.pane)
+    let (available, current, mode) = pet.read_with(cx, |pet, _| {
+        (
+            pet.motion.visible && pet.motion.unlocked,
+            pet.pane,
+            pet.mode,
+        )
     })?;
     if !available {
         return Ok(());
@@ -34,7 +44,7 @@ pub(super) fn open(pet: WindowHandle<Pet>, cx: &mut AsyncApp) -> Result<()> {
     let window = cx.update(|cx| {
         cx.open_window(options(kind, cx), move |window, cx| {
             let composer_window = window.window_handle();
-            let input = cx.new(Composer::new);
+            let input = cx.new(|cx| Composer::new(mode == Mode::DeepSeek, cx));
             input.update(cx, |input, cx| input.focus(window, cx));
             let mut last_rows = 1;
             let composer = composer_window.downcast::<Composer>().unwrap();
@@ -54,11 +64,12 @@ pub(super) fn open(pet: WindowHandle<Pet>, cx: &mut AsyncApp) -> Result<()> {
             })
             .detach();
             cx.subscribe(&input, move |_, event, cx| {
-                // A local reply doesn't need a copy of the message. Don't retain
-                // it in the task, the bubble, or a transcript.
-                let send = matches!(event, ComposerEvent::Sent(text) if !text.trim().is_empty());
+                let message = match event {
+                    ComposerEvent::Sent(text) => Some(text.clone()),
+                    ComposerEvent::Cancelled => None,
+                };
                 cx.spawn(async move |cx| {
-                    if let Err(error) = finish(pet, composer_window, send, cx) {
+                    if let Err(error) = finish(pet, composer_window, message, cx) {
                         eprintln!("Sovpet 切换文字回复失败：{error:#}");
                     }
                 })
@@ -87,10 +98,21 @@ fn resize_composer(
     let Ok(rows) = source.read_with(cx, |composer, _| composer.visible_rows()) else {
         return Ok(());
     };
-    let kind = Kind::Composer { rows };
+    resize(pet, source.into(), Kind::Composer { rows }, cx)
+}
+
+fn resize(
+    pet: WindowHandle<Pet>,
+    source: AnyWindowHandle,
+    kind: Kind,
+    cx: &mut AsyncApp,
+) -> Result<()> {
     let pane = pet.update(cx, |pet, _, _| {
         let pane = pet.pane.as_mut()?;
-        if pane.window != source.into() || !pane.kind.is_composer() || pane.kind == kind {
+        if pane.window != source
+            || pane.kind.is_composer() != kind.is_composer()
+            || pane.kind == kind
+        {
             return None;
         }
         pane.kind = kind;
@@ -105,20 +127,20 @@ fn resize_composer(
 fn finish(
     pet: WindowHandle<Pet>,
     source: AnyWindowHandle,
-    send: bool,
+    message: Option<String>,
     cx: &mut AsyncApp,
 ) -> Result<()> {
-    let Ok(Some(mut pane)) = pet.update(cx, |pet, _, cx| {
+    let Ok(Some((mut pane, mode, message))) = pet.update(cx, |pet, _, cx| {
         // Ignore events from a closed or superseded input, including repeated
         // sends after this very window has already become the reply.
         let pane = pet
             .pane
             .filter(|pane| pane.window == source && pane.kind.is_composer())?;
-        if !send || !pet.motion.visible || !pet.motion.unlocked {
+        let Some(message) = message.filter(|_| pet.motion.visible && pet.motion.unlocked) else {
             pet.dismiss_chat(cx);
             return None;
-        }
-        Some(pane)
+        };
+        Some((pane, pet.mode, message))
     }) else {
         return Ok(());
     };
@@ -130,7 +152,15 @@ fn finish(
         }
         // Keep the same HWND and existing foreground focus. Only the view
         // changes, so the reply can handle Esc without a global binding.
-        window.replace_root(cx, Reply::new);
+        window.replace_root(cx, |window, cx| {
+            let mut reply = Reply::new(window, cx);
+            match mode {
+                Mode::Local => {}
+                Mode::InvalidConfig => reply.text = "云端配置有误。".into(),
+                Mode::DeepSeek => reply.wait(pet, source, ai::request(message), cx),
+            }
+            reply
+        });
         window.set_window_title("Sovpet · 回复");
         true
     })?;
@@ -180,6 +210,9 @@ fn options(kind: Kind, cx: &App) -> WindowOptions {
 
 struct Reply {
     focus: FocusHandle,
+    text: SharedString,
+    scroll: gpui::ScrollHandle,
+    pending: Option<Task<()>>,
 }
 
 impl Reply {
@@ -192,7 +225,84 @@ impl Reply {
             }
         })
         .detach();
-        Self { focus }
+        Self {
+            focus,
+            text: "听到了，我在呢。".into(),
+            scroll: gpui::ScrollHandle::new(),
+            pending: None,
+        }
+    }
+
+    fn wait(
+        &mut self,
+        pet: WindowHandle<Pet>,
+        source: AnyWindowHandle,
+        response: async_channel::Receiver<String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.text = "…".into();
+        // Dropping the view cancels this task and closes the sole receiver.
+        // A result already queued on the UI loop can only update its own view.
+        self.pending = Some(cx.spawn(async move |this, cx| {
+            let text = response
+                .recv()
+                .await
+                .unwrap_or_else(|_| "暂时无法发送。".into());
+            let Ok(true) = pet.read_with(cx, |pet, _| {
+                pet.motion.visible
+                    && pet.motion.unlocked
+                    && pet
+                        .pane
+                        .is_some_and(|pane| pane.window == source && pane.kind == Kind::Reply)
+            }) else {
+                return;
+            };
+            let Ok(Ok(kind)) = source.update(cx, |_, window, cx| {
+                this.update(cx, |reply, cx| {
+                    if !window.is_window_active() {
+                        window.remove_window();
+                        return Kind::Reply;
+                    }
+                    reply.text = text.into();
+                    cx.notify();
+                    reply.kind(window)
+                })
+            }) else {
+                return;
+            };
+            if resize(pet, source, kind, cx).is_err() {
+                eprintln!("Sovpet 调整回复尺寸失败。");
+            }
+        }));
+    }
+
+    fn kind(&self, window: &Window) -> Kind {
+        let run = window.text_style().to_run(self.text.len());
+        let rows = |width: i32| {
+            let inner_width = width as f32 - 2. * (REPLY_PADDING + 1.);
+            window
+                .text_system()
+                .shape_text(
+                    self.text.clone(),
+                    px(REPLY_FONT),
+                    std::slice::from_ref(&run),
+                    Some(px(inner_width)),
+                    None,
+                )
+                .map(|lines| {
+                    lines
+                        .iter()
+                        .map(|line| 1 + line.wrap_boundaries().len())
+                        .sum::<usize>()
+                })
+                .unwrap_or(5)
+        };
+        if rows(Kind::Reply.size().0) == 1 {
+            Kind::Reply
+        } else {
+            let width = Kind::ExpandedReply { rows: 1 }.size().0;
+            Kind::ExpandedReply { rows: rows(width) }
+        }
     }
 }
 
@@ -208,12 +318,19 @@ impl Render for Reply {
             })
             .border_1()
             .border_color(rgba(0xffffff22))
-            .px(px(14.))
-            .flex()
-            .items_center()
-            .text_size(px(15.))
+            .px(px(REPLY_PADDING))
+            .py(px(10.))
+            .line_height(px(CHAT_LINE_HEIGHT as f32))
+            .text_size(px(REPLY_FONT))
             .text_color(rgb(0xf3f6f5))
-            .child("听到了，我在呢。")
+            .child(
+                gpui::div()
+                    .id("reply-body")
+                    .size_full()
+                    .overflow_y_scroll()
+                    .track_scroll(&self.scroll)
+                    .child(self.text.clone()),
+            )
     }
 }
 
@@ -252,7 +369,7 @@ mod tests {
         let outcome = Rc::new(RefCell::new(None));
         let result = outcome.clone();
         gpui::Application::new().run(move |cx| {
-            super::super::open(cx, crate::skin::Skin::embedded().unwrap()).unwrap();
+            super::super::open(cx, crate::skin::Skin::embedded().unwrap(), Mode::Local).unwrap();
             let pet = cx
                 .windows()
                 .into_iter()
@@ -375,6 +492,72 @@ mod tests {
         Ok(hwnd)
     }
 
+    // Use the real waiting view and UI task but never open the credential store
+    // or send a request, even on a developer machine with cloud chat enabled.
+    async fn waiting_reply(
+        pet: WindowHandle<Pet>,
+        cx: &mut AsyncApp,
+    ) -> Result<(HWND, async_channel::Sender<String>)> {
+        let hwnd = reopen_and_send(pet, cx).await?;
+        let source = pet.read_with(cx, |pet, _| pet.pane.unwrap().window)?;
+        let (tx, rx) = async_channel::bounded(1);
+        source.update(cx, |_, window, cx| {
+            window
+                .root::<Reply>()
+                .flatten()
+                .unwrap()
+                .update(cx, |reply, cx| {
+                    assert_eq!(reply.text.as_ref(), "听到了，我在呢。");
+                    reply.wait(pet, source, rx, cx);
+                    assert_eq!(reply.text.as_ref(), "…");
+                    cx.notify();
+                });
+        })?;
+        Ok((hwnd, tx))
+    }
+
+    async fn exercise_responses(pet: WindowHandle<Pet>, cx: &mut AsyncApp) -> Result<()> {
+        let pane = |cx: &AsyncApp| pet.read_with(cx, |pet, _| pet.pane).ok().flatten();
+        let (hwnd, tx) = waiting_reply(pet, cx).await?;
+        let source = pane(cx).unwrap().window;
+        let foreground = unsafe { GetForegroundWindow() };
+        let body = "这是用来验证长回复自动折行和滚动的本地文字。🙂\n".repeat(6);
+        tx.try_send(body.clone())?;
+        wait_for(cx, "scrollable reply", |cx| {
+            source
+                .update(cx, |_, window, cx| {
+                    let entity = window.root::<Reply>().flatten().unwrap();
+                    let reply = entity.read(cx);
+                    reply.text.as_ref() == body && reply.scroll.max_offset().height > px(0.)
+                })
+                .unwrap_or(false)
+        })
+        .await?;
+        ensure!(native(source, cx)? == hwnd && unsafe { GetForegroundWindow() } == foreground);
+        check_rounded_corners(hwnd, pane_bounds(hwnd, Kind::ExpandedReply { rows: 5 })?)?;
+        escape(hwnd);
+        wait_for(cx, "close long reply", |cx| pane(cx).is_none()).await?;
+
+        let (hwnd, tx) = waiting_reply(pet, cx).await?;
+        escape(hwnd);
+        wait_for(cx, "Esc cancels request", |cx| {
+            pane(cx).is_none() && tx.is_closed()
+        })
+        .await?;
+        let (_, tx) = waiting_reply(pet, cx).await?;
+        open(pet, cx)?;
+        wait_for(cx, "replacement cancels request", |_| tx.is_closed()).await?;
+        ensure!(tx.try_send("迟到".into()).is_err());
+        ensure!(pane(cx).is_some_and(|p| p.kind.is_composer()));
+        let (hwnd, tx) = waiting_reply(pet, cx).await?;
+        unsafe { SendMessageW(hwnd, WM_ACTIVATE, Some(WPARAM(WA_INACTIVE as usize)), None) };
+        wait_for(cx, "blur cancels request", |cx| {
+            pane(cx).is_none() && tx.is_closed()
+        })
+        .await?;
+        Ok(())
+    }
+
     async fn exercise(pet: WindowHandle<Pet>, cx: &mut AsyncApp) -> Result<()> {
         let pane = |cx: &AsyncApp| pet.read_with(cx, |pet, _| pet.pane).ok().flatten();
         wait_for(cx, "unlocked, visible pet", |cx| {
@@ -455,17 +638,19 @@ mod tests {
         unsafe { SendMessageW(reply, WM_ACTIVATE, Some(WPARAM(WA_INACTIVE as usize)), None) };
         wait_for(cx, "deactivation dismisses reply", |cx| pane(cx).is_none()).await?;
 
-        reopen_and_send(pet, cx).await?;
+        exercise_responses(pet, cx).await?;
+        let (_, tx) = waiting_reply(pet, cx).await?;
         pet.read_with(cx, |pet, _| pet.tray.hide_pet())?;
         wait_for(cx, "hide dismisses reply", |cx| {
-            pane(cx).is_none()
+            tx.is_closed()
+                && pane(cx).is_none()
                 && pet
                     .read_with(cx, |pet, _| !pet.motion.visible)
                     .unwrap_or(false)
         })
         .await?;
         super::super::set_pet_visible(pet, cx, true)?;
-        finish(pet, input.window, true, cx)?;
+        finish(pet, input.window, Some("迟到".into()), cx)?;
         ensure!(pane(cx).is_none(), "old send resurfaced after restore");
 
         open(pet, cx)?;
@@ -494,7 +679,7 @@ mod tests {
                 .unwrap_or(false)
         })
         .await?;
-        finish(pet, source, true, cx)?;
+        finish(pet, source, Some("迟到".into()), cx)?;
         ensure!(
             pane(cx).is_none(),
             "late send reopened chat after deactivation"
@@ -533,6 +718,33 @@ mod tests {
         })
         .await?;
         ensure!(pane(cx).is_none(), "unlock reopened the input");
+        let (_, tx) = waiting_reply(pet, cx).await?;
+        unsafe {
+            SendMessageW(
+                pet_hwnd,
+                WM_WTSSESSION_CHANGE,
+                Some(WPARAM(WTS_SESSION_LOCK as usize)),
+                None,
+            )
+        };
+        wait_for(cx, "lock cancels request", |cx| {
+            pane(cx).is_none() && tx.is_closed()
+        })
+        .await?;
+        unsafe {
+            SendMessageW(
+                pet_hwnd,
+                WM_WTSSESSION_CHANGE,
+                Some(WPARAM(WTS_SESSION_UNLOCK as usize)),
+                None,
+            )
+        };
+        wait_for(cx, "unlock after cancellation", |cx| {
+            pet.read_with(cx, |pet, _| pet.motion.unlocked)
+                .unwrap_or(false)
+        })
+        .await?;
+        ensure!(tx.try_send("迟到".into()).is_err() && pane(cx).is_none());
         // Leave a composer open for the native pet close at the end of the test.
         open(pet, cx)?;
         ensure!(pane(cx).is_some());

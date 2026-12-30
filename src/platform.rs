@@ -4,6 +4,7 @@
 //! Native Windows behavior for the GPUI-owned desktop window.
 
 pub mod chat;
+pub mod credentials;
 pub mod session;
 pub mod shape;
 pub mod tray;

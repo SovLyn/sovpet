@@ -27,13 +27,14 @@ use windows::{
 use super::{fit, hwnd, set_style, window_dpi, window_rect, work_area};
 
 pub(crate) const CHAT_RADIUS: i32 = 12;
-pub(crate) const COMPOSER_LINE_HEIGHT: i32 = 22;
+pub(crate) const CHAT_LINE_HEIGHT: i32 = 22;
 pub(crate) const COMPOSER_MAX_ROWS: usize = 3;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Kind {
     Composer { rows: usize },
     Reply,
+    ExpandedReply { rows: usize },
 }
 
 impl Kind {
@@ -45,9 +46,12 @@ impl Kind {
         match self {
             Self::Composer { rows } => {
                 let extra = rows.clamp(1, COMPOSER_MAX_ROWS) as i32 - 1;
-                (300, 46 + extra * COMPOSER_LINE_HEIGHT)
+                (300, 46 + extra * CHAT_LINE_HEIGHT)
             }
             Self::Reply => (200, 44),
+            Self::ExpandedReply { rows } => {
+                (300, 44 + (rows.clamp(1, 5) as i32 - 1) * CHAT_LINE_HEIGHT)
+            }
         }
     }
 }
@@ -242,6 +246,14 @@ mod tests {
             anchored_rect(work, work, Kind::Composer { rows: 3 }.size(), 144),
             work
         );
+    }
+
+    #[test]
+    fn long_replies_are_limited_to_five_visible_rows() {
+        assert_eq!(Kind::Reply.size(), (200, 44));
+        for (rows, height) in [(1, 44), (2, 66), (5, 132), (100, 132)] {
+            assert_eq!(Kind::ExpandedReply { rows }.size(), (300, height));
+        }
     }
 
     #[test]

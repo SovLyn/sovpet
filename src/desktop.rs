@@ -22,6 +22,7 @@ use image::{Frame, RgbaImage};
 use motion::{Motion, Pose};
 
 use crate::{
+    ai::Mode,
     platform::{
         self, PET_SIDE as SIDE,
         tray::{Command, Tray},
@@ -63,6 +64,7 @@ struct Pet {
     press: Option<Press>,
     motion: Motion,
     timer: Option<Task<()>>,
+    mode: Mode,
     pane: Option<platform::chat::Pane>,
     tray: Tray,
 }
@@ -199,11 +201,12 @@ fn render_image(mut pixels: RgbaImage) -> Arc<RenderImage> {
     Arc::new(RenderImage::new([Frame::new(pixels)]))
 }
 
-pub fn open(cx: &mut App, skin: Skin) -> Result<()> {
+pub fn open(cx: &mut App, skin: Skin, mode: Mode) -> Result<()> {
     chat_input::bind_keys(cx);
     let (tray, events) = Tray::install(&skin.idle)?;
     let pet = Pet {
         tray,
+        mode,
         breath: skin.breathe.then(|| Breath::from_idle(&skin.idle)),
         idle: render_image(skin.idle),
         happy: skin.happy.map(render_image),
@@ -452,7 +455,7 @@ mod tests {
             // during the observation period, which would preempt the blink.
             let mut skin = Skin::embedded().unwrap();
             skin.happy = None;
-            open(cx, skin).unwrap();
+            open(cx, skin, Mode::Local).unwrap();
             let handle = cx
                 .windows()
                 .into_iter()

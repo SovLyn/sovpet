@@ -11,11 +11,13 @@ use gpui::{
     prelude::*, px, relative, rgb, size,
 };
 
-use crate::platform::chat::{COMPOSER_LINE_HEIGHT, COMPOSER_MAX_ROWS};
+use crate::{
+    ai::INPUT_LIMIT as LIMIT,
+    platform::chat::{CHAT_LINE_HEIGHT, COMPOSER_MAX_ROWS},
+};
 
 const KEY_CONTEXT: &str = "SovpetChatComposer";
-const LIMIT: usize = 256;
-const LINE_HEIGHT: f32 = COMPOSER_LINE_HEIGHT as f32;
+const LINE_HEIGHT: f32 = CHAT_LINE_HEIGHT as f32;
 
 #[derive(Clone, PartialEq, gpui::Action)]
 #[action(namespace = sovpet_chat, no_json, no_register)]
@@ -73,6 +75,7 @@ pub(super) enum ComposerEvent {
 
 pub(super) struct Composer {
     focus: FocusHandle,
+    cloud: bool,
     text: String,
     // Byte offsets, always on scalar boundaries. Keep the anchor fixed on shift/drag.
     anchor: usize,
@@ -89,9 +92,10 @@ pub(super) struct Composer {
 impl EventEmitter<ComposerEvent> for Composer {}
 
 impl Composer {
-    pub(super) fn new(cx: &mut Context<Self>) -> Self {
+    pub(super) fn new(cloud: bool, cx: &mut Context<Self>) -> Self {
         Self {
             focus: cx.focus_handle(),
+            cloud,
             text: String::new(),
             anchor: 0,
             caret: 0,
@@ -627,7 +631,11 @@ impl Element for EditorLine {
         let rows = logical_lines(&editor.text)
             .map(|range| {
                 let text = if placeholder {
-                    "输入点什么…"
+                    if editor.cloud {
+                        "发送给 DeepSeek…"
+                    } else {
+                        "输入点什么…"
+                    }
                 } else {
                     &editor.text[range.clone()]
                 };
@@ -794,7 +802,7 @@ impl Render for Composer {
                         .flex_shrink_0()
                         .text_size(px(11.))
                         .text_color(rgb(0xffbcab))
-                        .child("最多 256 字"),
+                        .child(format!("最多 {LIMIT} 字")),
                 )
             })
     }
