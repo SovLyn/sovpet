@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: LicenseRef-MITNC-1.1
 // Rights-Reserved: TDM reserved under EU 2019/790 Art. 4(3), subject to LICENSE
 
-use std::sync::Arc;
+use std::{io::Write, sync::Arc};
 
 use super::*;
 use crate::memory::{self, Candidate, Context};
@@ -49,13 +49,32 @@ pub(crate) fn send(
                 None => build_request(client, key, &text, png.as_deref()),
             })
         });
-        Some(match (response, context) {
+        let answer = match (response, &context) {
             // Another process may have changed or deleted a fact while HTTP was pending.
             (Ok(_), Some(ctx)) if !ctx.store.current(ctx.revision) => STALE.to_string().into(),
             (Ok(raw), Some(ctx)) => decode(&raw, text, ctx.revision),
             (Ok(reply), None) => reply.into(),
             (Err(error), _) => error.to_string().into(),
-        })
+        };
+        // Temporary opt-in diagnostics. Never print the request, error or reply.
+        if let Some(ctx) = &context
+            && std::env::var("SOVPET_MEMORY_TRACE").as_deref() == Ok("1")
+        {
+            let result = match (&answer.remembered, answer.text.as_str()) {
+                (Some(_), _) => "ok",
+                (_, EMPTY_REPLY) => "empty",
+                (_, INVALID_REPLY) => "invalid",
+                (_, STALE) => "stale",
+                _ => "error",
+            };
+            let _ = writeln!(
+                std::io::stderr(),
+                "[sovpet:memory] turns={} facts={} result={result}",
+                ctx.history.turns().len(),
+                ctx.facts.len()
+            );
+        }
+        Some(answer)
     })
 }
 

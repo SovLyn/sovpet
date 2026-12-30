@@ -167,6 +167,14 @@ cargo test --locked --bin sovpet memory_in_real_windows -- --ignored --nocapture
 
 **真实 DeepSeek 联调（单独授权，不属于自动测试）。** 此前在第二轮观察到 HTTP 200 但 `message.content` 为空。将历史助手消息由纯文本改为与输出协议一致的 JSON 后，在隔离 `LOCALAPPDATA` 的 Release 实窗中通过托盘开启记忆。用合成测试词连续三轮，每轮收起气泡再重开，核对原词和逆序结果；当时库中无长期记录。选择「新对话」后不再带旧问答。另用合成称呼验证提取一条事实、退出重启后在无历史时召回。这次修复后的验收共发出 6 次手动请求，不能保证模型每次都返回非空正文或提取指定事实。
 
+**临时诊断（默认关闭）**：设置 `SOVPET_MEMORY_TRACE=1` 后，带记忆的请求结束时向标准错误输出一行，不写日志文件。可在 PowerShell 执行以下命令，只为本次回环测试开启诊断，不调用真实接口，不更改后续会话的环境变量：
+
+```powershell
+cmd /d /c "set SOVPET_MEMORY_TRACE=1&& cargo test --locked --bin sovpet memory_empty_reply -- --nocapture"
+```
+
+示例：`[sovpet:memory] turns=1 facts=0 result=empty` 表示本次上下文有一轮历史、没有附带长期事实，服务返回空正文。`invalid` 表示格式或内容无效，`stale` 表示记忆版本或开关已变更，`error` 表示其他错误。`ok` 只代表解析成功，不代表界面已接收或长期记录已保存。
+
 **换肤重启另行验证，不属于上面的自动测试。** 与 `windows_smoke` 的独立目录不同，两次启动共用同一临时 `LOCALAPPDATA`，没有云端配置。先运行 `cargo run --locked -- --builtin`，退出后再运行 `cargo run --locked -- --skin assets/snowcap`。每次启动前在测试库中写入一个已过期项目，用它确认程序确实读取了该库。两次启动均清理了过期项目，并保留记忆开关和稳定偏好。
 
 待人工复核：
