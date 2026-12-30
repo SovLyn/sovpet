@@ -1,9 +1,15 @@
 // SPDX-License-Identifier: LicenseRef-MITNC-1.1
 // Rights-Reserved: TDM reserved under EU 2019/790 Art. 4(3), subject to LICENSE
 
-use std::{io::Write, net::TcpStream, thread};
+use std::{io::Write, net::TcpStream, thread, time::Instant};
+
+use base64::Engine;
+use image::{ExtendedColorType, ImageEncoder, codecs::png::PngEncoder};
 
 use super::*;
+
+// Tests using run/spawn_request share the production single-flight lock.
+static WORKER_TESTS: Mutex<()> = Mutex::new(());
 
 #[test]
 fn only_an_explicit_valid_switch_enables_cloud_chat() {
@@ -39,7 +45,7 @@ fn only_an_explicit_valid_switch_enables_cloud_chat() {
 fn one_bounded_non_thinking_turn_with_sensitive_auth() {
     let client = client_builder().https_only(true).build().unwrap();
     let message = "你好\n\"🙂\"";
-    let request = build_request(&client, "dummy", message).unwrap();
+    let request = build_request(&client, "dummy", message, None).unwrap();
     assert_eq!(
         request.url().as_str(),
         "https://api.deepseek.com/chat/completions"
@@ -60,10 +66,54 @@ fn one_bounded_non_thinking_turn_with_sensitive_auth() {
             ],
         })
     );
-    assert!(build_request(&client, "dummy", " \n").is_err());
-    assert!(build_request(&client, "dummy", &"猫".repeat(2000)).is_ok());
-    assert!(build_request(&client, "dummy", &"猫".repeat(2001)).is_err());
+    assert!(build_request(&client, "dummy", " \n", None).is_err());
+    assert!(build_request(&client, "dummy", &"猫".repeat(2000), None).is_ok());
+    assert!(build_request(&client, "dummy", &"猫".repeat(2001), None).is_err());
     assert_eq!(TIMEOUT, Duration::from_secs(30));
+}
+
+fn synthetic_png(red: u8) -> Arc<[u8]> {
+    let mut bytes = Vec::new();
+    PngEncoder::new(&mut bytes)
+        .write_image(&[red, 0, 0, 255], 1, 1, ExtendedColorType::Rgba8)
+        .unwrap();
+    bytes.into()
+}
+
+fn assert_png_turn(data: &Value, message: Option<&str>, png: &[u8]) {
+    let mut blocks = Vec::new();
+    if let Some(text) = message {
+        blocks.push(json!({"type": "text", "text": text}));
+    }
+    blocks.push(json!({
+        "type": "image_url",
+        "image_url": {"url": format!("data:image/png;base64,{}", STANDARD.encode(png))},
+    }));
+    assert_eq!(
+        data,
+        &json!({
+            "model": "deepseek-flash", "stream": false, "thinking": {"type": "disabled"},
+            "max_tokens": 256,
+            "messages": [
+                {"role": "system", "content": IMAGE_SYSTEM_PROMPT},
+                {"role": "user", "content": blocks},
+            ],
+        })
+    );
+}
+
+#[test]
+fn one_png_turn_with_optional_text() {
+    let client = client_builder().https_only(true).build().unwrap();
+    let png = synthetic_png(17);
+    let note = " 这里\n\"怎么看\"🙂？ ";
+    for (message, expected) in [(note, Some(note)), ("", None), (" \n\t", None)] {
+        let request = build_request(&client, "dummy", message, Some(&png)).unwrap();
+        let body = request.body().unwrap().as_bytes().unwrap();
+        assert_png_turn(&serde_json::from_slice(body).unwrap(), expected, &png);
+    }
+    assert!(build_request(&client, "dummy", &"猫".repeat(INPUT_LIMIT), Some(&png)).is_ok());
+    assert!(build_request(&client, "dummy", &"猫".repeat(INPUT_LIMIT + 1), Some(&png)).is_err());
 }
 
 // Exercise the HTTP reader directly so these cases can run in parallel and
@@ -74,7 +124,7 @@ fn exchange_with(
 ) -> Result<String, &'static str> {
     let listener = loopback::listen();
     let port = listener.local_addr().unwrap().port();
-    let (client, request) = loopback::prepare_local(port, "本机测试", Some("dummy")).unwrap();
+    let (client, request) = loopback::prepare_local(port, "本机测试", None, Some("dummy")).unwrap();
     let (tx, rx) = async_channel::bounded(1);
     let cancel = rx.clone();
     let server = thread::spawn(move || {
@@ -128,12 +178,13 @@ fn refuses_redirects_and_never_displays_http_error_bodies() {
 
 #[test]
 fn worker_recovers_only_on_a_new_send() {
+    let _guard = WORKER_TESTS.lock().unwrap();
     let listener = loopback::listen();
     let port = listener.local_addr().unwrap().port();
     let no_request = || {
         assert_eq!(listener.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
     };
-    let missing = spawn_request(move || loopback::prepare_local(port, "未发送", None));
+    let missing = spawn_request(move || loopback::prepare_local(port, "未发送", None, None));
     assert_eq!(
         missing.recv_blocking().unwrap(),
         "请检查 Windows 凭据 Sovpet/DeepSeek。"
@@ -144,7 +195,11 @@ fn worker_recovers_only_on_a_new_send() {
     // or changes to the developer's network, and no race with another listener.
     let offline = tokio::net::TcpSocket::new_v4().unwrap();
     offline.bind("127.0.0.1:0".parse().unwrap()).unwrap();
-    let refused = loopback::request(offline.local_addr().unwrap().port(), "无法连接".into());
+    let refused = loopback::request(
+        offline.local_addr().unwrap().port(),
+        "无法连接".into(),
+        None,
+    );
     assert_eq!(refused.recv_blocking().unwrap(), NETWORK_ERROR);
 
     for (status, expected) in [
@@ -153,10 +208,10 @@ fn worker_recovers_only_on_a_new_send() {
         (Some(401), "请检查 DeepSeek 密钥或权限。"),
         (Some(429), "请求太频繁，稍后再聊吧。"),
     ] {
-        let rx = loopback::request(port, "第一条".into());
+        let rx = loopback::request(port, "第一条".into(), None);
         let mut stream = loopback::accept(&listener, "第一条").unwrap();
         // A second send cannot queue up behind the slow one.
-        let busy = loopback::request(port, "不应发送".into());
+        let busy = loopback::request(port, "不应发送".into(), None);
         assert_eq!(
             busy.recv_blocking().unwrap(),
             "上一条请求还在结束，请稍后再发。"
@@ -174,7 +229,7 @@ fn worker_recovers_only_on_a_new_send() {
         assert_eq!(rx.recv_blocking().unwrap(), expected);
         no_request();
 
-        let next = loopback::request(port, "重新发送".into());
+        let next = loopback::request(port, "重新发送".into(), None);
         let stream = loopback::accept(&listener, "重新发送").unwrap();
         let body = json!({"choices":[{"message":{"content":"已恢复"}}]});
         loopback::respond(stream, 200, &body.to_string()).unwrap();
@@ -184,10 +239,75 @@ fn worker_recovers_only_on_a_new_send() {
 }
 
 #[test]
+fn cancelled_and_failed_pngs_are_not_resubmitted() {
+    let _guard = WORKER_TESTS.lock().unwrap();
+    let listener = loopback::listen();
+    let port = listener.local_addr().unwrap().port();
+    let no_request = || {
+        assert_eq!(listener.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
+    };
+
+    let png = synthetic_png(33);
+    let cancelled = loopback::request(port, String::new(), Some(png.clone()));
+    let (stream, data) = loopback::accept_request(&listener).unwrap();
+    assert_png_turn(&data, None, &png);
+    cancelled.close();
+    assert!(loopback::disconnected(stream));
+    assert!(cancelled.recv_blocking().is_err());
+    // Closing the receiver returns immediately; wait until the worker has released single-flight.
+    let start = Instant::now();
+    while cancelled.sender_count() != 0 {
+        assert!(start.elapsed() < Duration::from_secs(3), "cancel stalled");
+        thread::sleep(Duration::from_millis(5));
+    }
+    no_request();
+
+    let png = synthetic_png(66);
+    let note = "这是什么？";
+    let failed = loopback::request(port, note.into(), Some(png.clone()));
+    let (stream, data) = loopback::accept_request(&listener).unwrap();
+    assert_png_turn(&data, Some(note), &png);
+    loopback::respond(stream, 429, "private error").unwrap();
+    assert_eq!(failed.recv_blocking().unwrap(), "请求太频繁，稍后再聊吧。");
+    no_request();
+
+    let next = loopback::request(port, "重新发文字".into(), None);
+    let stream = loopback::accept(&listener, "重新发文字").unwrap();
+    let success = r#"{"choices":[{"message":{"content":"收到了"}}]}"#;
+    loopback::respond(stream, 200, success).unwrap();
+    assert_eq!(next.recv_blocking().unwrap(), "收到了");
+    no_request();
+
+    let png = synthetic_png(99);
+    let next = loopback::request(port, String::new(), Some(png.clone()));
+    let (stream, data) = loopback::accept_request(&listener).unwrap();
+    assert_png_turn(&data, None, &png);
+    loopback::respond(stream, 200, success).unwrap();
+    assert_eq!(next.recv_blocking().unwrap(), "收到了");
+    no_request();
+}
+
+#[test]
+fn cancelling_while_preparing_png_never_connects() {
+    let _guard = WORKER_TESTS.lock().unwrap();
+    let listener = loopback::listen();
+    let port = listener.local_addr().unwrap().port();
+    let png = synthetic_png(17);
+    let (tx, rx) = async_channel::bounded(1);
+    let result = run(&tx, move || {
+        let prepared = loopback::prepare_local(port, "", Some(&png), Some("dummy")).unwrap();
+        drop(rx);
+        Ok(prepared)
+    });
+    assert_eq!(result, Err("已取消。"));
+    assert_eq!(listener.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
+}
+
+#[test]
 fn cancellation_before_exchange_never_connects() {
     let listener = loopback::listen();
     let port = listener.local_addr().unwrap().port();
-    let (client, request) = loopback::prepare_local(port, "取消", Some("dummy")).unwrap();
+    let (client, request) = loopback::prepare_local(port, "取消", None, Some("dummy")).unwrap();
     let (tx, rx) = async_channel::bounded(1);
     drop(rx);
     assert_eq!(execute(&tx, client, request, TIMEOUT), Err("已取消。"));

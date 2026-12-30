@@ -31,7 +31,7 @@ pub enum Event {
     DpiChanged,
 }
 
-fn initially_unlocked() -> bool {
+pub(super) fn is_unlocked() -> bool {
     let mut data = PWSTR::null();
     let mut bytes = 0;
     // Subscribe before querying so we cannot miss a transition at startup.
@@ -74,7 +74,7 @@ fn subscribe(hwnd: HWND) -> Result<Receiver<Event>> {
         // Display recovery must work even when session notifications are unavailable.
         match WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION) {
             Ok(()) => {
-                let _ = tx.try_send(Event::Unlocked(initially_unlocked()));
+                let _ = tx.try_send(Event::Unlocked(is_unlocked()));
             }
             Err(error) => eprintln!("Sovpet 无法监听锁屏，已暂停动画：{error:#}"),
         }

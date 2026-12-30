@@ -34,6 +34,7 @@ include = [
 [target.'cfg(windows)'.dependencies]
 anyhow = "1"
 async-channel = "2.5"
+base64 = "0.22"
 fastrand = "2.5"
 futures-lite = "2.7"
 gpui = { version = "=0.2.2", default-features = false, features = ["windows-manifest"] }
@@ -49,11 +50,13 @@ toml = { version = "1", default-features = false, features = ["std", "parse", "s
 tray-icon = { version = "=0.29.0", default-features = false }
 windows = { version = "0.61", features = [
     "Win32_Foundation",
+    "Win32_Graphics_Dwm",
     "Win32_Graphics_Gdi",
     "Win32_Security_Credentials",
     "Win32_Storage_FileSystem",
     "Win32_System_RemoteDesktop",
     "Win32_UI_HiDpi",
+    "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ] }

@@ -3,6 +3,8 @@
 
 //! One turn at a time; the reply window owns any in-flight request.
 
+mod capture;
+
 use anyhow::Result;
 use gpui::{
     AnyWindowHandle, App, AsyncApp, Context, FocusHandle, SharedString, Task, TitlebarOptions,
@@ -11,7 +13,9 @@ use gpui::{
 };
 
 use super::{
-    Pet, chat_frame,
+    Pet,
+    attachment::Turn,
+    chat_frame,
     chat_input::{Composer, ComposerEvent},
 };
 use crate::{
@@ -25,7 +29,7 @@ const REPLY_PADDING: f32 = 14.;
 pub(super) fn open(pet: WindowHandle<Pet>, cx: &mut AsyncApp) -> Result<()> {
     let (available, current, mode) = pet.read_with(cx, |pet, _| {
         (
-            pet.motion.visible && pet.motion.unlocked,
+            pet.motion.visible && pet.motion.unlocked && pet.picker.is_none(),
             pet.pane,
             pet.mode,
         )
@@ -44,16 +48,26 @@ pub(super) fn open(pet: WindowHandle<Pet>, cx: &mut AsyncApp) -> Result<()> {
     let window = cx.update(|cx| {
         cx.open_window(options(kind, cx), move |window, cx| {
             let composer_window = window.window_handle();
-            let input = cx.new(|cx| Composer::new(mode == Mode::DeepSeek, cx));
+            let input = cx.new(|cx| {
+                cx.observe_window_activation(window, Composer::discard_on_blur)
+                    .detach();
+                let cloud = match mode {
+                    Mode::DeepSeek => true,
+                    Mode::Local | Mode::InvalidConfig => false,
+                    #[cfg(test)]
+                    Mode::Loopback(_) => true,
+                };
+                Composer::new(cloud, cx)
+            });
             input.update(cx, |input, cx| input.focus(window, cx));
-            let mut last_rows = 1;
+            let mut last_kind = kind;
             let composer = composer_window.downcast::<Composer>().unwrap();
             cx.observe(&input, move |input, cx| {
-                let rows = input.read(cx).visible_rows();
-                if rows == last_rows {
+                let kind = input.read(cx).kind();
+                if kind == last_kind {
                     return;
                 }
-                last_rows = rows;
+                last_kind = kind;
                 // Native resize messages must run outside the composer update.
                 cx.spawn(async move |cx| {
                     if let Err(error) = resize_composer(pet, composer, cx) {
@@ -65,7 +79,12 @@ pub(super) fn open(pet: WindowHandle<Pet>, cx: &mut AsyncApp) -> Result<()> {
             .detach();
             cx.subscribe(&input, move |_, event, cx| {
                 let message = match event {
-                    ComposerEvent::Sent(text) => Some(text.clone()),
+                    ComposerEvent::Capture => {
+                        cx.spawn(async move |cx| capture::run(pet, composer, cx).await)
+                            .detach();
+                        return;
+                    }
+                    ComposerEvent::Sent(turn) => Some(turn.clone()),
                     ComposerEvent::Cancelled => None,
                 };
                 cx.spawn(async move |cx| {
@@ -95,10 +114,10 @@ fn resize_composer(
     cx: &mut AsyncApp,
 ) -> Result<()> {
     // Reread the desired size in case another edit queued a resize already.
-    let Ok(rows) = source.read_with(cx, |composer, _| composer.visible_rows()) else {
+    let Ok(kind) = source.read_with(cx, |composer, _| composer.kind()) else {
         return Ok(());
     };
-    resize(pet, source.into(), Kind::Composer { rows }, cx)
+    resize(pet, source.into(), kind, cx)
 }
 
 fn resize(
@@ -127,7 +146,7 @@ fn resize(
 fn finish(
     pet: WindowHandle<Pet>,
     source: AnyWindowHandle,
-    message: Option<String>,
+    message: Option<Turn>,
     cx: &mut AsyncApp,
 ) -> Result<()> {
     let Ok(Some((mut pane, mode, message))) = pet.update(cx, |pet, _, cx| {
@@ -136,7 +155,9 @@ fn finish(
         let pane = pet
             .pane
             .filter(|pane| pane.window == source && pane.kind.is_composer())?;
-        let Some(message) = message.filter(|_| pet.motion.visible && pet.motion.unlocked) else {
+        let Some(message) =
+            message.filter(|_| pet.motion.visible && pet.motion.unlocked && pet.picker.is_none())
+        else {
             pet.dismiss_chat(cx);
             return None;
         };
@@ -145,7 +166,10 @@ fn finish(
         return Ok(());
     };
     let switched = source.update(cx, |_, window, cx| {
-        if !window.is_window_active() {
+        let stale_image = message.png.is_some()
+            && (!matches!(pane.kind, Kind::Preview { .. })
+                || (mode == Mode::DeepSeek && !crate::platform::chat::is_foreground(window)));
+        if !window.is_window_active() || stale_image {
             // The user switched away before the queued send arrived.
             window.remove_window();
             return false;
@@ -157,11 +181,12 @@ fn finish(
             match mode {
                 Mode::Local => {}
                 Mode::InvalidConfig => reply.text = "云端配置有误。".into(),
-                Mode::DeepSeek => reply.wait(pet, source, ai::request(message), cx),
-                #[cfg(test)]
-                Mode::Loopback(port) => {
-                    reply.wait(pet, source, ai::loopback::request(port, message), cx)
-                }
+                _ => reply.wait(
+                    pet,
+                    source,
+                    ai::request(mode, message.text, message.png),
+                    cx,
+                ),
             }
             reply
         });
@@ -709,7 +734,15 @@ mod tests {
         })
         .await?;
         super::super::set_pet_visible(pet, cx, true)?;
-        finish(pet, input.window, Some("迟到".into()), cx)?;
+        finish(
+            pet,
+            input.window,
+            Some(Turn {
+                text: "迟到".into(),
+                png: None,
+            }),
+            cx,
+        )?;
         ensure!(pane(cx).is_none(), "old send resurfaced after restore");
 
         open(pet, cx)?;
@@ -738,7 +771,15 @@ mod tests {
                 .unwrap_or(false)
         })
         .await?;
-        finish(pet, source, Some("迟到".into()), cx)?;
+        finish(
+            pet,
+            source,
+            Some(Turn {
+                text: "迟到".into(),
+                png: None,
+            }),
+            cx,
+        )?;
         ensure!(
             pane(cx).is_none(),
             "late send reopened chat after deactivation"

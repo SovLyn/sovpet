@@ -1,6 +1,6 @@
 # 架构草案
 
-当前已接入本地文字交互、可选单模型请求和本地主动搭话。`src/main.rs` 选择皮肤并读取聊天模式，`src/skin.rs` 在创建窗口前校验、解码，`src/desktop.rs` 负责 GPUI 视图与纹理，`src/platform.rs` 负责原生能力。`src/ai.rs` 处理单轮文字请求，尚未建立聊天或记忆存储。
+当前已接入本地文字交互、可选单模型请求、本地主动搭话和手动选区截图。`src/main.rs` 选择皮肤并读取聊天模式，`src/skin.rs` 在创建窗口前校验、解码，`src/desktop.rs` 负责 GPUI 视图与纹理，`src/platform.rs` 负责原生能力。`src/ai.rs` 处理单轮文字或图文请求，尚未建立聊天或记忆存储。
 
 ## 基本选择
 
@@ -43,6 +43,12 @@
 `src/desktop/aside.rs` 只在角色可见、解锁、未开勿扰且没有手动聊天时运行一个可取消的 GPUI 任务。用已有依赖树中的 `fastrand` 2.5（MIT 或 Apache-2.0）抽取 45–90 分钟的等待时间和本地短句，同一轮调度中相邻两次不重复。手动聊天会取消任务，关闭文字窗口后重新计时，不依赖动画帧或网络线程。
 
 到点时先检查是否正在按住角色，再按前台客户区是否覆盖整块显示器判断全屏；全屏或查询失败时跳过本次。`Kind::Aside` 共用文字窗布局与圆角，但使用 `WS_EX_NOACTIVATE`，不调用 `SetForegroundWindow`。6 秒后只关闭原搭话窗。拖动角色、隐藏、锁屏、开启勿扰或打开聊天都会提前收起搭话。
+
+## M4.1 手动选区截图
+
+`src/desktop/chat/capture.rs` 协调当前输入窗、角色可见性和选区生命周期。`src/platform/capture/selection.rs` 在现有消息循环中临时创建 Win32 遮罩，用鼠标按下点确定显示器，在物理像素坐标中限制选区。选择期间不预取屏幕。锁屏、隐藏、显示变化或输入窗关闭时销毁选择器。松手后复核窗口、显示器和会话状态，清掉遮罩，`src/platform/capture.rs` 用 GDI `BitBlt` 只复制选区，随即恢复窗口。不需要 `xcap`、全局键盘监听或第二套渲染循环。
+
+`src/desktop/attachment.rs` 在后台从同一份像素生成 PNG 和缩略图。输入窗只持有当前附件，预览尚未绘制时不能提交。移除或重截时释放旧纹理；重截取消不恢复旧图。发送沿用 M3 的单并发与取消逻辑，在 `user` 内容块里内联 PNG，不使用文件托管。复用依赖树中的 `base64` 0.22（MIT 或 Apache-2.0）直接写入请求体。具体发送范围见[隐私文档](privacy.md#首版手动截图流程要求)。
 
 ## 首版数据流（规划）
 
@@ -118,13 +124,14 @@ GPUI 等待事件而不轮询。`platform/session.rs` 在现有窗口上订阅�
 ## macOS 的预留范围
 
 业务规则、记忆、模型协议不导入 Win32 类型；Windows 实现集中在平台模块中。
-GPUI 和截图候选库的跨平台能力只是后续起点，不等于 macOS 已支持。
+GPUI 的跨平台能力只是后续起点；当前截图依赖 Windows GDI，不支持 macOS。
 现在不编写空 macOS adapter；未来允许平台能力有所差异。
 
 ## 参考与版本策略
 
 - [GPUI 0.2.2 文档](https://docs.rs/crate/gpui/0.2.2)
 - [透明背景](https://docs.rs/gpui/0.2.2/gpui/enum.WindowBackgroundAppearance.html)
-- [XCap](https://github.com/nashaofu/xcap)
+- [Windows BitBlt](https://learn.microsoft.com/windows/win32/api/wingdi/nf-wingdi-bitblt)
+- [DeepSeek 图像理解](https://api-docs.deepseek.com/zh-cn/guides/vision/)
 
 GPUI 版本选择见 [开发文档](development.md)；若必须使用 Git 依赖，固定 commit，不追随浮动分支。

@@ -11,9 +11,10 @@ use gpui::{
     prelude::*, px, relative, rgb, size,
 };
 
+use super::attachment::{Attachment, Prepared, Turn};
 use crate::{
     ai::INPUT_LIMIT as LIMIT,
-    platform::chat::{CHAT_LINE_HEIGHT, COMPOSER_MAX_ROWS},
+    platform::chat::{CHAT_LINE_HEIGHT, COMPOSER_MAX_ROWS, Kind, PREVIEW_HEIGHT},
 };
 
 const KEY_CONTEXT: &str = "SovpetChatComposer";
@@ -69,13 +70,16 @@ pub(super) fn bind_keys(cx: &mut App) {
 }
 
 pub(super) enum ComposerEvent {
-    Sent(String),
+    Capture,
+    Sent(Turn),
     Cancelled,
 }
 
 pub(super) struct Composer {
     focus: FocusHandle,
     cloud: bool,
+    attachment: Attachment,
+    submitted: bool,
     text: String,
     // Byte offsets, always on scalar boundaries. Keep the anchor fixed on shift/drag.
     anchor: usize,
@@ -93,9 +97,13 @@ impl EventEmitter<ComposerEvent> for Composer {}
 
 impl Composer {
     pub(super) fn new(cloud: bool, cx: &mut Context<Self>) -> Self {
+        cx.on_release(|this, cx| this.attachment.clear(None, cx))
+            .detach();
         Self {
             focus: cx.focus_handle(),
             cloud,
+            attachment: Attachment::Empty,
+            submitted: false,
             text: String::new(),
             anchor: 0,
             caret: 0,
@@ -113,7 +121,21 @@ impl Composer {
         self.focus.focus(window);
     }
 
-    pub(super) fn visible_rows(&self) -> usize {
+    pub(super) fn kind(&self) -> Kind {
+        let rows = self.visible_rows();
+        if self.attachment.has_preview() {
+            Kind::Preview { rows }
+        } else {
+            Kind::Composer { rows }
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn preview_ready(&self) -> bool {
+        self.attachment.turn(None).is_some()
+    }
+
+    fn visible_rows(&self) -> usize {
         logical_lines(&self.text).take(COMPOSER_MAX_ROWS).count()
     }
 
@@ -190,11 +212,43 @@ impl Composer {
         cx.notify();
     }
 
-    fn send(&self, cx: &mut Context<Self>) {
-        if self.marked.is_none()
-            && let Some(message) = sendable(&self.text)
+    fn send(&mut self, cx: &mut Context<Self>) {
+        if !self.submitted
+            && self.marked.is_none()
+            && let Some(turn) = self.attachment.turn(sendable(&self.text))
         {
-            cx.emit(ComposerEvent::Sent(message.to_owned()));
+            self.submitted = true;
+            cx.emit(ComposerEvent::Sent(turn));
+        }
+    }
+
+    fn capture(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.cloud
+            && self.marked.is_none()
+            && !self.submitted
+            && !matches!(self.attachment, Attachment::Pending)
+        {
+            self.attachment.clear(Some(window), cx);
+            self.attachment = Attachment::Pending;
+            self.dragging = false;
+            cx.notify();
+            cx.emit(ComposerEvent::Capture);
+        }
+    }
+
+    pub(super) fn captured(
+        &mut self,
+        result: Result<Option<Prepared>, ()>,
+        cx: &mut Context<Self>,
+    ) {
+        self.attachment.complete(result);
+        cx.notify();
+    }
+
+    pub(super) fn discard_on_blur(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !window.is_window_active() && self.attachment.has_preview() {
+            self.attachment.clear(Some(window), cx);
+            cx.notify();
         }
     }
 
@@ -631,7 +685,9 @@ impl Element for EditorLine {
         let rows = logical_lines(&editor.text)
             .map(|range| {
                 let text = if placeholder {
-                    if editor.cloud {
+                    if editor.attachment.has_preview() {
+                        "选填问题，也可只发图…"
+                    } else if editor.cloud {
                         "发送给 DeepSeek…"
                     } else {
                         "输入点什么…"
@@ -770,18 +826,28 @@ impl Element for EditorLine {
     }
 }
 
+fn button(text: &'static str) -> gpui::Stateful<gpui::Div> {
+    div()
+        .id(text)
+        .cursor_pointer()
+        .flex_shrink_0()
+        .rounded(px(6.))
+        .px(px(7.))
+        .py(px(4.))
+        .text_size(px(13.))
+        .line_height(px(18.))
+        .text_color(rgb(0xffffff))
+        .bg(rgb(0x375451))
+        .hover(|style| style.bg(rgb(0x456b65)))
+        .child(text)
+}
+
 impl Render for Composer {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        div()
-            .relative()
-            .key_context(KEY_CONTEXT)
-            .track_focus(&self.focus)
-            .on_action(cx.listener(Self::edit))
-            .size_full()
-            .flex()
-            .items_center()
-            .gap(px(8.))
-            .px(px(14.))
+        let preview = self.attachment.has_preview();
+        let editor = div()
+            .flex_1()
+            .min_w(px(0.))
             .cursor(CursorStyle::IBeam)
             .on_mouse_down(MouseButton::Left, cx.listener(Self::mouse_down))
             .on_mouse_move(cx.listener(Self::mouse_move))
@@ -794,10 +860,16 @@ impl Render for Composer {
                 MouseButton::Left,
                 cx.listener(|this, _, _, _| this.dragging = false),
             )
-            .child(super::chat_frame::background(self.over_limit))
-            .child(div().flex_1().min_w(px(0.)).child(EditorLine(cx.entity())))
-            .when(self.over_limit, |root| {
-                root.child(
+            .child(EditorLine(cx.entity()));
+        let row = div()
+            .flex()
+            .flex_1()
+            .w_full()
+            .items_center()
+            .gap(px(6.))
+            .child(editor)
+            .when(self.over_limit, |row| {
+                row.child(
                     div()
                         .flex_shrink_0()
                         .text_size(px(11.))
@@ -805,6 +877,88 @@ impl Render for Composer {
                         .child(format!("最多 {LIMIT} 字")),
                 )
             })
+            .when(matches!(self.attachment, Attachment::Failed), |row| {
+                row.child(
+                    div()
+                        .text_size(px(12.))
+                        .text_color(rgb(0xffbcab))
+                        .child("截图失败，请重试"),
+                )
+            })
+            .when(preview, |row| {
+                row.child(button("移除").on_click(cx.listener(|this, _, window, cx| {
+                    this.attachment.clear(Some(window), cx);
+                    this.focus(window, cx);
+                    cx.notify();
+                })))
+            })
+            .when(self.cloud, |row| {
+                if matches!(self.attachment, Attachment::Pending) {
+                    row.child(
+                        div()
+                            .text_size(px(12.))
+                            .text_color(rgb(0xd2ddd9))
+                            .child("准备预览…"),
+                    )
+                } else {
+                    row.child(
+                        button(if preview { "重截" } else { "截图" })
+                            .on_click(cx.listener(|this, _, window, cx| this.capture(window, cx))),
+                    )
+                }
+            });
+        div()
+            .relative()
+            .key_context(KEY_CONTEXT)
+            .track_focus(&self.focus)
+            .on_action(cx.listener(Self::edit))
+            .size_full()
+            .flex()
+            .flex_col()
+            .child(super::chat_frame::background(self.over_limit))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .size_full()
+                    .px(px(12.))
+                    .when(preview, |root| {
+                        root.child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .flex_shrink_0()
+                                .w_full()
+                                .h(px(PREVIEW_HEIGHT as f32))
+                                .pt(px(10.))
+                                .gap(px(8.))
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .h(px(104.))
+                                        .bg(rgb(0x15191e))
+                                        .rounded(px(6.))
+                                        .child(self.attachment.thumbnail(self.kind())),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .w_full()
+                                        .text_size(px(12.))
+                                        .text_color(rgb(0xf4f5ef))
+                                        .child("发送给 DeepSeek · 可能计费")
+                                        .child(
+                                            button("发送图文").on_click(
+                                                cx.listener(|this, _, _, cx| this.send(cx)),
+                                            ),
+                                        ),
+                                ),
+                        )
+                    })
+                    .child(row),
+            )
     }
 }
 

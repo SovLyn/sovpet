@@ -15,20 +15,28 @@ use anyhow::Context;
 
 use super::*;
 
-pub(crate) fn request(port: u16, message: String) -> Receiver<String> {
-    spawn_request(move || prepare_local(port, &message, Some("dummy")))
+pub(crate) fn request(port: u16, message: String, png: Option<Arc<[u8]>>) -> Receiver<String> {
+    super::request(Mode::Loopback(port), message, png)
 }
 
 pub(super) fn prepare_local(
     port: u16,
     message: &str,
+    png: Option<&[u8]>,
     key: Option<&str>,
 ) -> Result<(Client, Request), &'static str> {
-    let (client, mut request) = prepare(message, key.map(String::from), client_builder())?;
-    *request.url_mut() = format!("http://127.0.0.1:{port}/chat/completions")
-        .parse()
-        .unwrap();
-    Ok((client, request))
+    prepare(Mode::Loopback(port), |client, _| {
+        build_request(client, key.ok_or(MISSING_KEY)?, message, png)
+    })
+}
+
+pub(super) fn redirect(mode: Mode, mut request: Request) -> Request {
+    if let Mode::Loopback(port) = mode {
+        *request.url_mut() = format!("http://127.0.0.1:{port}/chat/completions")
+            .parse()
+            .unwrap();
+    }
+    request
 }
 
 pub(crate) fn listen() -> TcpListener {
@@ -38,6 +46,18 @@ pub(crate) fn listen() -> TcpListener {
 }
 
 pub(crate) fn accept(listener: &TcpListener, expected: &str) -> anyhow::Result<TcpStream> {
+    let (stream, data) = accept_request(listener)?;
+    anyhow::ensure!(
+        data["messages"]
+            == json!([
+                {"role": "system", "content": DEFAULT_SYSTEM_PROMPT},
+                {"role": "user", "content": expected},
+            ])
+    );
+    Ok(stream)
+}
+
+pub(crate) fn accept_request(listener: &TcpListener) -> anyhow::Result<(TcpStream, Value)> {
     // A regression that prevents the worker from starting must not hang the test.
     let start = Instant::now();
     let mut stream = loop {
@@ -68,18 +88,11 @@ pub(crate) fn accept(listener: &TcpListener, expected: &str) -> anyhow::Result<T
         }
     }
     let length = length.context("missing content length")?;
-    anyhow::ensure!(length <= RESPONSE_LIMIT);
+    // Tests only send short text and tiny synthetic PNGs.
+    anyhow::ensure!(length <= 64 * 1024);
     let mut body = vec![0; length];
     reader.read_exact(&mut body)?;
-    let data = serde_json::from_slice::<Value>(&body)?;
-    anyhow::ensure!(
-        data["messages"]
-            == json!([
-                {"role": "system", "content": DEFAULT_SYSTEM_PROMPT},
-                {"role": "user", "content": expected},
-            ])
-    );
-    Ok(stream)
+    Ok((stream, serde_json::from_slice(&body)?))
 }
 
 pub(crate) fn respond(mut stream: TcpStream, status: u16, body: &str) -> std::io::Result<()> {

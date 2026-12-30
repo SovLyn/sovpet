@@ -2,6 +2,7 @@
 // Rights-Reserved: TDM reserved under EU 2019/790 Art. 4(3), subject to LICENSE
 
 mod aside;
+mod attachment;
 mod breath;
 mod chat;
 mod chat_frame;
@@ -68,6 +69,7 @@ struct Pet {
     aside_timer: Option<Task<()>>,
     mode: Mode,
     pane: Option<platform::chat::Pane>,
+    picker: Option<platform::capture::Picker>,
     tray: Tray,
 }
 
@@ -127,6 +129,7 @@ impl Pet {
     }
 
     fn dismiss_chat(&mut self, cx: &mut App) {
+        self.picker = None;
         if let Some(pane) = self.pane.take() {
             let _ = pane
                 .window
@@ -156,6 +159,7 @@ impl Pet {
                     // The active drag owns the anchor and may straddle the seam.
                     Event::DpiChanged if pet.press.as_ref().is_some_and(|p| p.dragged) => None,
                     Event::DpiChanged | Event::DisplayChanged => {
+                        pet.picker = None;
                         pet.end_press(None, cx);
                         Some((pet.motion.visible, pet.pane))
                     }
@@ -226,6 +230,7 @@ pub fn open(cx: &mut App, skin: Skin, mode: Mode) -> Result<()> {
         timer: None,
         aside_timer: None,
         pane: None,
+        picker: None,
     };
     let side = px(SIDE as f32);
     let options = WindowOptions {
@@ -276,6 +281,7 @@ pub fn open(cx: &mut App, skin: Skin, mode: Mode) -> Result<()> {
             } else {
                 let _ = handle.update(cx, |pet, _, cx| {
                     if pet.pane.is_some_and(|pane| !windows.contains(&pane.window)) {
+                        pet.picker = None;
                         pet.pane = None;
                     }
                     pet.sync_asides(handle, cx);

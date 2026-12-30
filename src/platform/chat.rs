@@ -14,8 +14,8 @@ use windows::{
         UI::{
             Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass},
             WindowsAndMessaging::{
-                GWL_EXSTYLE, GWL_STYLE, GetWindowLongW, HWND_TOPMOST, SWP_FRAMECHANGED,
-                SWP_NOACTIVATE, SWP_NOOWNERZORDER, SWP_NOZORDER, SWP_SHOWWINDOW,
+                GWL_EXSTYLE, GWL_STYLE, GetForegroundWindow, GetWindowLongW, HWND_TOPMOST,
+                SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOOWNERZORDER, SWP_NOZORDER, SWP_SHOWWINDOW,
                 SetForegroundWindow, SetWindowPos, WM_DISPLAYCHANGE, WM_NCDESTROY,
                 WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
             },
@@ -29,10 +29,12 @@ use super::{fit, hwnd, set_style, window_dpi, window_rect, work_area};
 pub(crate) const CHAT_RADIUS: i32 = 12;
 pub(crate) const CHAT_LINE_HEIGHT: i32 = 22;
 pub(crate) const COMPOSER_MAX_ROWS: usize = 3;
+pub(crate) const PREVIEW_HEIGHT: i32 = 148;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Kind {
     Composer { rows: usize },
+    Preview { rows: usize },
     Aside,
     Reply,
     ExpandedReply { rows: usize },
@@ -40,7 +42,7 @@ pub(crate) enum Kind {
 
 impl Kind {
     pub(crate) fn is_composer(self) -> bool {
-        matches!(self, Self::Composer { .. })
+        matches!(self, Self::Composer { .. } | Self::Preview { .. })
     }
 
     pub(crate) fn size(self) -> (i32, i32) {
@@ -48,6 +50,10 @@ impl Kind {
             Self::Composer { rows } => {
                 let extra = rows.clamp(1, COMPOSER_MAX_ROWS) as i32 - 1;
                 (300, 46 + extra * CHAT_LINE_HEIGHT)
+            }
+            Self::Preview { rows } => {
+                let (width, height) = Self::Composer { rows }.size();
+                (width, height + PREVIEW_HEIGHT)
             }
             Self::Aside => (300, 44),
             Self::Reply => (200, 44),
@@ -76,14 +82,17 @@ impl Pane {
         set_style(native, GWL_STYLE, WS_POPUP.0)?;
         set_style(native, GWL_EXSTYLE, extended)?;
         unsafe { SetWindowSubclass(native, Some(on_message), 1, 0).ok()? };
+        self.reveal(pet, cx, self.kind != Kind::Aside)
+    }
+
+    pub(crate) fn reveal(self, pet: AnyWindowHandle, cx: &mut AsyncApp, focus: bool) -> Result<()> {
+        let native = self.window.update(cx, |_, window, _| hwnd(window))??;
         self.position(native, pet, cx, true)?;
-        if self.kind == Kind::Aside {
-            return Ok(());
+        if focus {
+            // GPUI 0.2.2's activate_window injects a global Alt keystroke; don't use it.
+            // If Windows denies activation, clicking the composer still focuses it.
+            let _ = unsafe { SetForegroundWindow(native) };
         }
-        // This is called only after an explicit click. GPUI 0.2.2's
-        // activate_window injects a global Alt keystroke; don't use it.
-        // If Windows denies activation, clicking the composer still focuses it.
-        let _ = unsafe { SetForegroundWindow(native) };
         Ok(())
     }
 
@@ -144,6 +153,12 @@ impl Pane {
         self.window.update(cx, |_, window, _| window.refresh())?;
         Ok(())
     }
+}
+
+// WM_ACTIVATE is forwarded asynchronously by GPUI. Immediately after showing a
+// previously hidden composer its GPUI activation flag may still be false.
+pub(crate) fn is_foreground(window: &gpui::Window) -> bool {
+    hwnd(window).is_ok_and(|native| native == unsafe { GetForegroundWindow() })
 }
 
 fn round_pane(hwnd: HWND) -> Result<()> {
@@ -269,6 +284,11 @@ mod tests {
     fn composer_grows_by_one_row_up_to_three() {
         for (rows, height) in [(0, 46), (1, 46), (2, 68), (3, 90), (4, 90)] {
             assert_eq!(Kind::Composer { rows }.size(), (300, height));
+            assert_eq!(
+                Kind::Preview { rows }.size(),
+                (300, height + PREVIEW_HEIGHT)
+            );
+            assert!(Kind::Preview { rows }.is_composer());
         }
     }
 }

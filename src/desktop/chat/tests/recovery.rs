@@ -99,6 +99,116 @@ async fn drag(hwnd: HWND, bubble: HWND, cx: &mut AsyncApp) -> Result<()> {
     .await
 }
 
+// Send messages only to this test's own HWND. Loopback mode supplies synthetic
+// pixels instead of ever opening a picker or reading the real desktop.
+fn click(hwnd: HWND, x: i32, y: i32) {
+    let dpi = unsafe { GetDpiForWindow(hwnd) } as i32;
+    let physical = |value| (value * dpi + 48) / 96;
+    let coords = LPARAM(((physical(y) << 16) | physical(x)) as isize);
+    for (msg, buttons) in [(WM_MOUSEMOVE, 0), (WM_LBUTTONDOWN, 1), (WM_LBUTTONUP, 0)] {
+        unsafe { SendMessageW(hwnd, msg, Some(WPARAM(buttons)), Some(coords)) };
+    }
+}
+
+async fn exercise_images(
+    pet: WindowHandle<Pet>,
+    server: &TcpListener,
+    cx: &mut AsyncApp,
+) -> Result<()> {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    for image_only in [false, true] {
+        open(pet, cx)?;
+        let source = pet.read_with(cx, |pet, _| pet.pane.unwrap().window)?;
+        let input = source.downcast::<Composer>().unwrap();
+        let hwnd = activate_for_test(source, cx).await?;
+        if !image_only {
+            unsafe { SendMessageW(hwnd, WM_CHAR, Some(WPARAM('问' as usize)), Some(LPARAM(1))) };
+        }
+        let ready = |cx: &mut AsyncApp| {
+            input
+                .read_with(cx, |input, _| input.preview_ready())
+                .unwrap_or(false)
+                && pane_bounds(hwnd, Kind::Preview { rows: 1 }).is_ok()
+        };
+        click(hwnd, 268, 23); // 截图
+        wait_for(cx, "synthetic preview", ready).await?;
+        if !image_only {
+            click(hwnd, 220, 171); // 移除
+            wait_for(cx, "remove preview", |_| composer_bounds(hwnd, 1).is_ok()).await?;
+            click(hwnd, 268, 23);
+            wait_for(cx, "second preview", ready).await?;
+            click(hwnd, 268, 171); // 重截
+            ensure!(!input.read_with(cx, |input, _| input.preview_ready())?);
+            wait_for(cx, "retaken preview", ready).await?;
+        }
+        ensure!(server.accept().unwrap_err().kind() == std::io::ErrorKind::WouldBlock);
+        if image_only {
+            click(hwnd, 250, 135); // 发送图文
+        } else {
+            unsafe {
+                SendMessageW(
+                    hwnd,
+                    WM_KEYDOWN,
+                    Some(WPARAM(0x0d)),
+                    Some(LPARAM(0x001c0001)),
+                )
+            };
+        }
+        let listener = server.try_clone()?;
+        let (stream, data) = cx
+            .background_executor()
+            .spawn(async move { loopback::accept_request(&listener) })
+            .await?;
+        let blocks = data["messages"][1]["content"].as_array().unwrap();
+        ensure!(blocks.len() == if image_only { 1 } else { 2 });
+        if !image_only {
+            ensure!(blocks[0]["text"] == "问");
+        }
+        let uri = blocks.last().unwrap()["image_url"]["url"].as_str().unwrap();
+        let png = STANDARD.decode(uri.strip_prefix("data:image/png;base64,").unwrap())?;
+        let sent = image::load_from_memory(&png)?.into_rgba8();
+        ensure!(sent.dimensions() == (32, 16));
+        ensure!(sent[(0, 0)].0 == [if image_only { 4 } else { 3 }, 90, 175, 255]);
+        loopback::respond(
+            stream,
+            200,
+            r#"{"choices":[{"message":{"content":"模拟看图"}}]}"#,
+        )?;
+        wait_for(cx, "image reply", |cx| has_text(pet, cx, "模拟看图")).await?;
+        escape(hwnd);
+        wait_for(cx, "image dismissed", |cx| {
+            pet.read_with(cx, |p, _| p.pane.is_none()).unwrap_or(false)
+        })
+        .await?;
+    }
+    open(pet, cx)?;
+    let source = pet.read_with(cx, |pet, _| pet.pane.unwrap().window)?;
+    let input = source.downcast::<Composer>().unwrap();
+    let hwnd = activate_for_test(source, cx).await?;
+    let ready = |cx: &mut AsyncApp| {
+        input
+            .read_with(cx, |c, _| c.preview_ready())
+            .unwrap_or(false)
+    };
+    click(hwnd, 268, 23);
+    wait_for(cx, "preview before blur", ready).await?;
+    unsafe { SendMessageW(hwnd, WM_ACTIVATE, Some(WPARAM(WA_INACTIVE as usize)), None) };
+    wait_for(cx, "blur discards image", |cx| {
+        !ready(cx) && composer_bounds(hwnd, 1).is_ok()
+    })
+    .await?;
+    activate_for_test(source, cx).await?;
+    click(hwnd, 268, 23);
+    wait_for(cx, "preview before Esc", ready).await?;
+    escape(hwnd);
+    wait_for(cx, "Esc discards image", |cx| {
+        pet.read_with(cx, |p, _| p.pane.is_none()).unwrap_or(false)
+    })
+    .await?;
+    ensure!(server.accept().unwrap_err().kind() == std::io::ErrorKind::WouldBlock);
+    Ok(())
+}
+
 async fn exercise(
     pet: WindowHandle<Pet>,
     server: &TcpListener,
@@ -109,6 +219,7 @@ async fn exercise(
             .unwrap_or(false)
     })
     .await?;
+    exercise_images(pet, server, cx).await?;
     let hwnd = native(pet.into(), cx)?;
     for (status, expected) in [
         (None, "暂时连不上 DeepSeek。"),
