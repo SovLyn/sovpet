@@ -149,7 +149,10 @@ fn drag_hide_and_restore() {
 }
 
 fn exercise_pet(snowcap: bool) {
+    // Never load the developer's DeepSeek switch or personal memory database.
+    let local = tempfile::tempdir().unwrap();
     let mut command = Command::new(env!("CARGO_BIN_EXE_sovpet"));
+    command.env("LOCALAPPDATA", local.path());
     if snowcap {
         command.args(["--skin", "assets/snowcap"]);
     } else {
