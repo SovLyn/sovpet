@@ -133,7 +133,7 @@ fn monitor_info(monitor: HMONITOR) -> Result<MONITORINFO> {
     Ok(info)
 }
 
-// Only check geometry when a local aside is due. Client bounds exclude the
+// Only check geometry for an upcoming aside or greeting. Client bounds exclude the
 // invisible resize borders of ordinary maximized windows. Skip on uncertainty.
 pub(crate) fn foreground_is_windowed() -> bool {
     unsafe {

@@ -3,20 +3,26 @@
 
 //! Desktop and session notifications on GPUI's existing UI thread.
 
+use std::time::Duration;
+
 use anyhow::Result;
 use async_channel::{Receiver, Sender};
 use windows::{
     Win32::{
         Foundation::{HWND, LPARAM, LRESULT, WPARAM},
-        System::RemoteDesktop::{
-            NOTIFY_FOR_THIS_SESSION, WTS_CURRENT_SESSION, WTS_SESSIONSTATE_UNLOCK, WTSFreeMemory,
-            WTSINFOEXW, WTSQuerySessionInformationW, WTSRegisterSessionNotification,
-            WTSSessionInfoEx, WTSUnRegisterSessionNotification,
+        System::{
+            RemoteDesktop::{
+                NOTIFY_FOR_THIS_SESSION, WTS_CURRENT_SESSION, WTS_SESSIONSTATE_UNLOCK,
+                WTSFreeMemory, WTSINFOEXW, WTSQuerySessionInformationW,
+                WTSRegisterSessionNotification, WTSSessionInfoEx, WTSUnRegisterSessionNotification,
+            },
+            SystemInformation::{GetLocalTime, GetTickCount64},
         },
         UI::{
             Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass},
             WindowsAndMessaging::{
-                SPI_SETWORKAREA, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_NCDESTROY, WM_SETTINGCHANGE,
+                PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND, PBT_APMSUSPEND, SPI_SETWORKAREA,
+                WM_DISPLAYCHANGE, WM_DPICHANGED, WM_NCDESTROY, WM_POWERBROADCAST, WM_SETTINGCHANGE,
                 WM_WTSSESSION_CHANGE, WTS_SESSION_LOCK, WTS_SESSION_UNLOCK,
             },
         },
@@ -26,12 +32,31 @@ use windows::{
 
 #[derive(Debug, PartialEq)]
 pub enum Event {
-    Unlocked(bool),
+    Initial(bool),
+    Session(Change, Duration),
     DisplayChanged,
     DpiChanged,
 }
 
-pub(super) fn is_unlocked() -> bool {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Change {
+    Lock,
+    Unlock,
+    Suspend,
+    ResumeAutomatic,
+    ResumeActivity,
+}
+
+// Unlike wall time, uptime includes sleep without jumping on timezone or clock edits.
+pub(crate) fn uptime() -> Duration {
+    Duration::from_millis(unsafe { GetTickCount64() })
+}
+
+pub(crate) fn local_hour() -> u16 {
+    unsafe { GetLocalTime().wHour }
+}
+
+pub(crate) fn is_unlocked() -> bool {
     let mut data = PWSTR::null();
     let mut bytes = 0;
     // Subscribe before querying so we cannot miss a transition at startup.
@@ -74,7 +99,7 @@ fn subscribe(hwnd: HWND) -> Result<Receiver<Event>> {
         // Display recovery must work even when session notifications are unavailable.
         match WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION) {
             Ok(()) => {
-                let _ = tx.try_send(Event::Unlocked(is_unlocked()));
+                let _ = tx.try_send(Event::Initial(is_unlocked()));
             }
             Err(error) => eprintln!("Sovpet 无法监听锁屏，已暂停动画：{error:#}"),
         }
@@ -105,10 +130,18 @@ unsafe extern "system" fn on_message(
             // Let GPUI update its scale, renderer and viewport synchronously first.
             let _ = unsafe { &*sender }.try_send(Event::DpiChanged);
         }
-        WM_WTSSESSION_CHANGE => {
-            let event = wparam.0 as u32;
-            if matches!(event, WTS_SESSION_LOCK | WTS_SESSION_UNLOCK) {
-                let _ = unsafe { &*sender }.try_send(Event::Unlocked(event == WTS_SESSION_UNLOCK));
+        WM_WTSSESSION_CHANGE | WM_POWERBROADCAST => {
+            let change = match (message, wparam.0 as u32) {
+                (WM_WTSSESSION_CHANGE, WTS_SESSION_LOCK) => Some(Change::Lock),
+                (WM_WTSSESSION_CHANGE, WTS_SESSION_UNLOCK) => Some(Change::Unlock),
+                (WM_POWERBROADCAST, PBT_APMSUSPEND) => Some(Change::Suspend),
+                (WM_POWERBROADCAST, PBT_APMRESUMEAUTOMATIC) => Some(Change::ResumeAutomatic),
+                (WM_POWERBROADCAST, PBT_APMRESUMESUSPEND) => Some(Change::ResumeActivity),
+                _ => None,
+            };
+            if let Some(change) = change {
+                // The UI task may not get to run until *after* the machine wakes.
+                let _ = unsafe { &*sender }.try_send(Event::Session(change, uptime()));
             }
         }
         WM_NCDESTROY => unsafe {
@@ -148,20 +181,26 @@ fn lock_events_on_a_private_window_stop_at_destruction() {
         .unwrap()
     };
     let states = subscribe(window).unwrap();
-    assert_eq!(states.try_recv().unwrap(), Event::Unlocked(true));
-    for event in [WTS_SESSION_LOCK, WTS_SESSION_UNLOCK] {
-        unsafe {
-            SendMessageW(
-                window,
-                WM_WTSSESSION_CHANGE,
-                Some(WPARAM(event as usize)),
-                None,
-            )
-        };
-        assert_eq!(
-            states.try_recv().unwrap(),
-            Event::Unlocked(event == WTS_SESSION_UNLOCK)
-        );
+    assert_eq!(states.try_recv().unwrap(), Event::Initial(true));
+    for (message, event, expected) in [
+        (WM_WTSSESSION_CHANGE, WTS_SESSION_LOCK, Change::Lock),
+        (WM_POWERBROADCAST, PBT_APMSUSPEND, Change::Suspend),
+        (
+            WM_POWERBROADCAST,
+            PBT_APMRESUMEAUTOMATIC,
+            Change::ResumeAutomatic,
+        ),
+        (
+            WM_POWERBROADCAST,
+            PBT_APMRESUMESUSPEND,
+            Change::ResumeActivity,
+        ),
+        (WM_WTSSESSION_CHANGE, WTS_SESSION_UNLOCK, Change::Unlock),
+    ] {
+        let before = uptime();
+        unsafe { SendMessageW(window, message, Some(WPARAM(event as usize)), None) };
+        assert!(matches!(states.try_recv(), Ok(Event::Session(change, at))
+            if change == expected && (before..=uptime()).contains(&at)));
     }
     unsafe { DestroyWindow(window).unwrap() };
     assert!(states.is_closed());

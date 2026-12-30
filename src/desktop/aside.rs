@@ -1,16 +1,21 @@
 // SPDX-License-Identifier: LicenseRef-MITNC-1.1
 // Rights-Reserved: TDM reserved under EU 2019/790 Art. 4(3), subject to LICENSE
 
-//! Occasional local one-liners. Never use the chat worker or inspect the conversation.
+//! Ordinary asides stay local. Only a confirmed return can start a cloud greeting.
 
 use std::time::Duration;
 
-use gpui::{App, AsyncApp, Context, Timer, WindowHandle};
+use gpui::{App, AsyncApp, Context, SharedString, Task, Timer, WindowHandle};
 
-use super::{Pet, chat};
-use crate::platform::{self, chat::Kind};
+use super::{Pet, absence, chat};
+use crate::{
+    ai::{self, Away, Mode},
+    platform::{self, chat::Kind, session},
+};
 
 const DISPLAY: Duration = Duration::from_secs(6);
+const SETTLE: Duration = Duration::from_secs(3);
+const COOLDOWN: Duration = Duration::from_secs(30 * 60);
 const LINES: &[&str] = &[
     "我没摸鱼，我在给桌面站岗。",
     "肩膀可以下班了，放松一下？",
@@ -21,6 +26,40 @@ const LINES: &[&str] = &[
     "伸个懒腰？我负责喊一二三。",
     "悄悄冒个泡。好了，潜回去。",
 ];
+const SHORT_RETURN: &[&str] = &["回来啦？位置给你留着呢。", "你回来得正好，我刚站完岗。"];
+const LONG_RETURN: &[&str] = &["欢迎回来，我都睡了好几觉了。", "可算换班了，桌面交还给你。"];
+
+pub(super) struct Asides {
+    pub(super) windowed: fn() -> bool,
+    pub(super) timer: Option<Task<()>>,
+    greeting: Option<Task<()>>,
+    last: Option<Duration>,
+}
+
+impl Default for Asides {
+    fn default() -> Self {
+        Self {
+            windowed: platform::foreground_is_windowed,
+            timer: None,
+            greeting: None,
+            last: None,
+        }
+    }
+}
+
+impl Asides {
+    // Reserve before starting a request, even if it later fails or is cancelled.
+    fn reserve(&mut self, now: Duration) -> bool {
+        if self
+            .last
+            .is_some_and(|last| now.saturating_sub(last) < COOLDOWN)
+        {
+            return false;
+        }
+        self.last = Some(now);
+        true
+    }
+}
 
 fn delay() -> Duration {
     Duration::from_secs(fastrand::u64(45 * 60..=90 * 60))
@@ -35,6 +74,9 @@ fn pick(previous: Option<usize>) -> usize {
 
 impl Pet {
     pub(super) fn dismiss_aside(&mut self, cx: &mut App) {
+        // This task owns both the delay and the sole response receiver. Dropping
+        // it also invalidates replies queued before a hide/restore or new return.
+        self.asides.greeting = None;
         if self.pane.is_some_and(|p| p.kind == Kind::Aside) {
             self.dismiss_chat(cx);
         }
@@ -44,18 +86,97 @@ impl Pet {
         self.motion.visible && self.motion.unlocked && !self.tray.quiet()
     }
 
+    fn ready_for_aside(&self) -> bool {
+        self.asides_enabled()
+            && self.pane.is_none()
+            && self.picker.is_none()
+            && self.press.is_none()
+    }
+
     pub(super) fn sync_asides(&mut self, handle: WindowHandle<Pet>, cx: &mut Context<Self>) {
-        if !self.asides_enabled() {
-            self.aside_timer = None;
+        if !self.asides_enabled() || self.pane.is_some_and(|p| p.kind != Kind::Aside) {
+            // A manual conversation cancels the whole interval. Its window-close
+            // notification starts a fresh one, even after Esc.
+            self.asides.timer = None;
             self.dismiss_aside(cx);
-        } else if self.pane.is_some_and(|p| p.kind != Kind::Aside) {
-            // Opening a manual conversation cancels the whole interval. Its
-            // window-close notification starts a fresh one, even after Esc.
-            self.aside_timer = None;
-        } else if self.aside_timer.is_none() {
-            self.aside_timer = Some(cx.spawn(async move |_, cx| {
-                run(handle, cx, delay, platform::foreground_is_windowed).await;
+        } else if self.asides.timer.is_none() {
+            let windowed = self.asides.windowed;
+            self.asides.timer = Some(cx.spawn(async move |_, cx| {
+                run(handle, cx, delay, windowed, session::uptime).await;
             }));
+        }
+    }
+
+    pub(super) fn on_return(
+        &mut self,
+        handle: WindowHandle<Pet>,
+        elapsed: Duration,
+        cx: &mut Context<Self>,
+    ) {
+        if elapsed < Duration::from_secs(600) || !self.ready_for_aside() {
+            return;
+        }
+        self.asides.greeting = Some(cx.spawn(async move |_, cx| {
+            Timer::after(SETTLE).await;
+            let Some(away) = absence::select(elapsed, || fastrand::u8(..3) == 0) else {
+                return;
+            };
+            greet(handle, away, cx).await;
+        }));
+    }
+}
+
+async fn greet(pet: WindowHandle<Pet>, away: Away, cx: &mut AsyncApp) {
+    let ready = |state: &Pet| {
+        state.ready_for_aside() && session::is_unlocked() && (state.asides.windowed)()
+    };
+    let Ok(Some(mode)) = pet.update(cx, |state, _, _| {
+        (state.mode != Mode::InvalidConfig
+            && ready(state)
+            && state.asides.reserve(session::uptime()))
+        .then_some(state.mode)
+    }) else {
+        return;
+    };
+    let text = if mode == Mode::Local {
+        let lines = match away {
+            Away::UnderHour => SHORT_RETURN,
+            Away::HourOrMore => LONG_RETURN,
+        };
+        lines[fastrand::usize(..lines.len())].into()
+    } else {
+        let response = ai::greeting(mode, away, session::local_hour());
+        // Bound the entire wait, including thread startup and credential access.
+        let Some(text) = futures_lite::future::or(
+            async {
+                Timer::after(ai::GREETING_TIMEOUT).await;
+                None
+            },
+            async { response.recv().await.ok() },
+        )
+        .await
+        else {
+            return;
+        };
+        if !pet.read_with(cx, |state, _| ready(state)).unwrap_or(false) {
+            return;
+        }
+        text.into()
+    };
+    display(pet, text, cx).await;
+}
+
+async fn display(pet: WindowHandle<Pet>, text: SharedString, cx: &mut AsyncApp) -> bool {
+    match chat::show_aside(pet, text, cx) {
+        Ok(source) => {
+            Timer::after(DISPLAY).await;
+            // Only close this exact window, never a replacement composer.
+            let _ = source.update(cx, |_, window, _| window.remove_window());
+            true
+        }
+        Err(error) => {
+            eprintln!("Sovpet 搭话气泡显示失败：{error:#}");
+            false
         }
     }
 }
@@ -65,27 +186,22 @@ pub(super) async fn run(
     cx: &mut AsyncApp,
     interval: fn() -> Duration,
     windowed: impl Fn() -> bool,
+    now: impl Fn() -> Duration,
 ) {
     let mut previous = None;
     loop {
         Timer::after(interval()).await;
-        let Ok(ready) = pet.read_with(cx, |pet, _| {
-            pet.asides_enabled() && pet.pane.is_none() && pet.press.is_none()
+        let Ok(ready) = pet.update(cx, |state, _, _| {
+            state.ready_for_aside() && windowed() && state.asides.reserve(now())
         }) else {
             return;
         };
-        if !ready || !windowed() {
+        if !ready {
             continue; // Skip, never queue or catch up.
         }
         let index = pick(previous);
-        match chat::show_aside(pet, LINES[index], cx) {
-            Ok(source) => {
-                previous = Some(index);
-                Timer::after(DISPLAY).await;
-                // Only close this exact window, never a replacement composer.
-                let _ = source.update(cx, |_, window, _| window.remove_window());
-            }
-            Err(error) => eprintln!("Sovpet 搭话气泡显示失败：{error:#}"),
+        if display(pet, LINES[index].into(), cx).await {
+            previous = Some(index);
         }
     }
 }
@@ -97,14 +213,26 @@ mod tests {
     #[test]
     fn short_lines_do_not_repeat_and_intervals_stay_in_range() {
         assert_eq!(DISPLAY, Duration::from_secs(6));
-        assert!(
-            LINES
-                .iter()
-                .all(|s| (1..=17).contains(&s.chars().count()) && !s.contains('\n'))
-        );
+        assert_eq!(SETTLE, Duration::from_secs(3));
+        for lines in [LINES, SHORT_RETURN, LONG_RETURN] {
+            assert!(
+                lines
+                    .iter()
+                    .all(|s| (1..=17).contains(&s.chars().count()) && !s.contains('\n'))
+            );
+        }
         for i in 0..LINES.len() {
             assert_ne!(LINES[i], LINES[pick(Some(i))]);
             assert!((2700..=5400).contains(&delay().as_secs()));
         }
+    }
+
+    #[test]
+    fn shared_cooldown_runs_from_start_even_without_a_reply() {
+        let mut state = Asides::default();
+        assert!(state.reserve(Duration::from_secs(10)));
+        assert!(!state.reserve(Duration::from_secs(9)));
+        assert!(!state.reserve(Duration::from_millis(1_809_999)));
+        assert!(state.reserve(Duration::from_secs(1810)));
     }
 }

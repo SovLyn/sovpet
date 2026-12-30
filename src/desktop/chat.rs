@@ -43,7 +43,10 @@ pub(super) fn open(pet: WindowHandle<Pet>, cx: &mut AsyncApp) -> Result<()> {
     {
         return Ok(());
     }
-    pet.update(cx, |pet, _, cx| pet.dismiss_chat(cx))?;
+    pet.update(cx, |pet, _, cx| {
+        pet.dismiss_aside(cx);
+        pet.dismiss_chat(cx);
+    })?;
     let kind = Kind::Composer { rows: 1 };
     let window = cx.update(|cx| {
         cx.open_window(options(kind, cx), move |window, cx| {
@@ -203,7 +206,7 @@ fn finish(
 
 pub(super) fn show_aside(
     pet: WindowHandle<Pet>,
-    text: &'static str,
+    text: SharedString,
     cx: &mut AsyncApp,
 ) -> Result<AnyWindowHandle> {
     let kind = Kind::Aside;
@@ -370,11 +373,11 @@ fn bubble() -> gpui::Div {
 }
 
 // No focus handle, key bindings, activation observer or model request.
-struct Aside(&'static str);
+struct Aside(SharedString);
 
 impl Render for Aside {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        bubble().child(self.0)
+        bubble().child(self.0.clone())
     }
 }
 
@@ -403,6 +406,7 @@ impl Render for Reply {
 mod tests {
     mod asides;
     mod recovery;
+    mod returns;
 
     use std::{
         cell::RefCell,

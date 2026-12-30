@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: LicenseRef-MITNC-1.1
 // Rights-Reserved: TDM reserved under EU 2019/790 Art. 4(3), subject to LICENSE
 
+mod absence;
 mod aside;
 mod attachment;
 mod breath;
@@ -66,7 +67,8 @@ struct Pet {
     press: Option<Press>,
     motion: Motion,
     timer: Option<Task<()>>,
-    aside_timer: Option<Task<()>>,
+    absence: absence::Absence,
+    asides: aside::Asides,
     mode: Mode,
     pane: Option<platform::chat::Pane>,
     picker: Option<platform::capture::Picker>,
@@ -137,23 +139,57 @@ impl Pet {
         }
     }
 
+    fn session_changed(
+        &mut self,
+        handle: WindowHandle<Pet>,
+        change: platform::session::Change,
+        at: std::time::Duration,
+        cx: &mut Context<Self>,
+    ) {
+        use absence::Transition;
+        match self
+            .absence
+            .observe(change, at, platform::session::is_unlocked)
+        {
+            Transition::Pause => {
+                self.motion.unlocked = false;
+                self.reset_motion(cx);
+                self.dismiss_chat(cx);
+                self.sync_asides(handle, cx);
+            }
+            Transition::Resume(elapsed) if !self.motion.unlocked => {
+                self.motion.unlocked = true;
+                self.reset_motion(cx);
+                self.sync_asides(handle, cx);
+                if let Some(elapsed) = elapsed {
+                    self.on_return(handle, elapsed, cx);
+                }
+            }
+            Transition::Resume(_) | Transition::Ignore => {}
+        }
+    }
+
     fn watch_desktop(window: &Window, cx: &mut Context<Self>) -> Result<()> {
         use platform::session::Event;
         let events = platform::session::watch(window)?;
         let handle = window.window_handle();
         let pet_window = handle.downcast::<Pet>().unwrap();
         cx.spawn(async move |this, cx| {
+            let mut subscribed = false;
             while let Ok(event) = events.recv().await {
                 let Ok(recover) = this.update(cx, |pet, cx| match event {
-                    Event::Unlocked(unlocked) => {
-                        if pet.motion.unlocked != unlocked {
-                            pet.motion.unlocked = unlocked;
-                            pet.reset_motion(cx);
-                        }
-                        if !unlocked {
-                            pet.dismiss_chat(cx);
-                        }
+                    Event::Initial(unlocked) => {
+                        subscribed = true;
+                        pet.motion.unlocked = unlocked;
+                        pet.reset_motion(cx);
                         pet.sync_asides(pet_window, cx);
+                        None
+                    }
+                    Event::Session(change, at) => {
+                        // Power broadcasts arrive even if WTS registration failed.
+                        if subscribed {
+                            pet.session_changed(pet_window, change, at, cx);
+                        }
                         None
                     }
                     // The active drag owns the anchor and may straddle the seam.
@@ -228,7 +264,8 @@ pub fn open(cx: &mut App, skin: Skin, mode: Mode) -> Result<()> {
         press: None,
         motion: Motion::default(),
         timer: None,
-        aside_timer: None,
+        absence: absence::Absence::default(),
+        asides: aside::Asides::default(),
         pane: None,
         picker: None,
     };
@@ -314,6 +351,7 @@ pub fn open(cx: &mut App, skin: Skin, mode: Mode) -> Result<()> {
             let show = match command {
                 Command::Quit => {
                     let _ = handle.update(cx, |pet, window, cx| {
+                        pet.asides = aside::Asides::default();
                         pet.dismiss_chat(cx);
                         window.remove_window();
                     });

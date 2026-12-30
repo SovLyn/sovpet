@@ -16,7 +16,7 @@ fn asides_in_real_windows() {
     run_local(exercise);
 }
 
-// Shorten the long interval only. Use the actual display duration, window,
+// Accelerate both the long interval and cooldown. Use the actual display duration, window,
 // close notifications, tray command channel and cancellation path.
 fn accelerate(
     pet: WindowHandle<Pet>,
@@ -24,9 +24,21 @@ fn accelerate(
     windowed: impl Fn() -> bool + 'static,
 ) -> Result<()> {
     pet.update(cx, |state, _, cx| {
-        assert!(state.aside_timer.is_some());
-        state.aside_timer = Some(cx.spawn(async move |_, cx| {
-            aside::run(pet, cx, || Duration::from_millis(250), windowed).await;
+        assert!(state.asides.timer.is_some());
+        state.asides = aside::Asides::default();
+        state.asides.timer = Some(cx.spawn(async move |_, cx| {
+            let now = Cell::new(crate::platform::session::uptime());
+            aside::run(
+                pet,
+                cx,
+                || Duration::from_millis(250),
+                windowed,
+                || {
+                    now.set(now.get() + Duration::from_secs(2700));
+                    now.get()
+                },
+            )
+            .await;
         }));
     })
 }
@@ -34,7 +46,7 @@ fn accelerate(
 async fn exercise(pet: WindowHandle<Pet>, cx: &mut AsyncApp) -> Result<()> {
     let pane = |cx: &AsyncApp| pet.read_with(cx, |pet, _| pet.pane).ok().flatten();
     let running = |cx: &AsyncApp| {
-        pet.read_with(cx, |pet, _| pet.aside_timer.is_some())
+        pet.read_with(cx, |pet, _| pet.asides.timer.is_some())
             .unwrap()
     };
     let visible = |cx: &AsyncApp| pane(cx).is_some_and(|p| p.kind == Kind::Aside);

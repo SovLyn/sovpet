@@ -72,6 +72,108 @@ fn one_bounded_non_thinking_turn_with_sensitive_auth() {
     assert_eq!(TIMEOUT, Duration::from_secs(30));
 }
 
+#[test]
+fn greetings_send_only_two_coarse_hints_and_have_a_smaller_budget() {
+    let _guard = WORKER_TESTS.lock().unwrap();
+    let listener = loopback::listen();
+    let mode = Mode::Loopback(listener.local_addr().unwrap().port());
+    assert_eq!(GREETING_TIMEOUT, Duration::from_secs(5));
+    for (away, hour, hint) in [
+        (
+            Away::UnderHour,
+            5,
+            "离开十分钟以上、不足一小时，现在是凌晨。",
+        ),
+        (Away::HourOrMore, 6, "离开一小时以上，现在是上午。"),
+        (Away::HourOrMore, 12, "离开一小时以上，现在是下午。"),
+        (Away::HourOrMore, 18, "离开一小时以上，现在是晚上。"),
+    ] {
+        let rx = greeting(mode, away, hour);
+        let (stream, body) = loopback::accept_request(&listener).unwrap();
+        assert_eq!(
+            body,
+            json!({
+                "model": "deepseek-flash", "stream": false, "thinking": {"type": "disabled"},
+                "max_tokens": 64,
+                "messages": [
+                    {"role": "system", "content": GREETING_PROMPT},
+                    {"role": "user", "content": hint},
+                ],
+            })
+        );
+        loopback::respond(
+            stream,
+            200,
+            r#"{"choices":[{"message":{"content":"回来啦。"}}]}"#,
+        )
+        .unwrap();
+        assert_eq!(rx.recv_blocking().unwrap(), "回来啦。");
+        assert!(rx.recv_blocking().is_err());
+    }
+    assert_eq!(listener.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
+}
+
+#[test]
+fn failed_or_timed_out_greetings_close_silently_without_retries() {
+    let _guard = WORKER_TESTS.lock().unwrap();
+    let listener = loopback::listen();
+    let mode = Mode::Loopback(listener.local_addr().unwrap().port());
+    for disabled in [Mode::Local, Mode::InvalidConfig] {
+        assert!(
+            greeting(disabled, Away::HourOrMore, 10)
+                .recv_blocking()
+                .is_err()
+        );
+    }
+    for (status, text) in [
+        (401, "private"),
+        (429, "private"),
+        (200, ""),
+        (200, "两\n行"),
+        (200, "123456789012345678"),
+    ] {
+        let rx = greeting(mode, Away::HourOrMore, 10);
+        let (stream, _) = loopback::accept_request(&listener).unwrap();
+        let body = json!({"choices":[{"message":{"content":text}}]});
+        loopback::respond(stream, status, &body.to_string()).unwrap();
+        assert!(rx.recv_blocking().is_err());
+        assert_eq!(listener.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
+    }
+    let start = Instant::now();
+    let rx = greeting(mode, Away::HourOrMore, 12);
+    let (stream, _) = loopback::accept_request(&listener).unwrap();
+    assert!(rx.recv_blocking().is_err());
+    assert!((Duration::from_secs(4)..Duration::from_secs(8)).contains(&start.elapsed()));
+    assert!(loopback::disconnected(stream));
+    assert_eq!(listener.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
+}
+
+#[test]
+fn manual_send_does_not_return_busy_while_cancelled_greeting_unwinds() {
+    let _guard = WORKER_TESTS.lock().unwrap();
+    let listener = loopback::listen();
+    let mode = Mode::Loopback(listener.local_addr().unwrap().port());
+    let pending = greeting(mode, Away::HourOrMore, 12);
+    let (first, _) = loopback::accept_request(&listener).unwrap();
+    drop(pending);
+    let manual = request(mode, "手动".into(), None);
+    let second = loopback::accept(&listener, "手动").unwrap();
+    assert!(loopback::disconnected(first));
+    assert!(
+        greeting(mode, Away::HourOrMore, 12)
+            .recv_blocking()
+            .is_err()
+    );
+    loopback::respond(
+        second,
+        200,
+        r#"{"choices":[{"message":{"content":"收到"}}]}"#,
+    )
+    .unwrap();
+    assert_eq!(manual.recv_blocking().unwrap(), "收到");
+    assert_eq!(listener.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
+}
+
 fn synthetic_png(red: u8) -> Arc<[u8]> {
     let mut bytes = Vec::new();
     PngEncoder::new(&mut bytes)
