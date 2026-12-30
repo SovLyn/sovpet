@@ -5,8 +5,9 @@
 
 use anyhow::Result;
 use gpui::{
-    AnyWindowHandle, App, AsyncApp, Context, TitlebarOptions, Window, WindowBackgroundAppearance,
-    WindowBounds, WindowHandle, WindowKind, WindowOptions, div, prelude::*, px, rgb, rgba, size,
+    AnyWindowHandle, App, AsyncApp, Context, FocusHandle, TitlebarOptions, Window,
+    WindowBackgroundAppearance, WindowBounds, WindowHandle, WindowKind, WindowOptions, prelude::*,
+    px, rgb, rgba, size,
 };
 
 use super::{
@@ -58,7 +59,7 @@ pub(super) fn open(pet: WindowHandle<Pet>, cx: &mut AsyncApp) -> Result<()> {
                 let send = matches!(event, ComposerEvent::Sent(text) if !text.trim().is_empty());
                 cx.spawn(async move |cx| {
                     if let Err(error) = finish(pet, composer_window, send, cx) {
-                        eprintln!("Sovpet 文字回复窗口打开失败：{error:#}");
+                        eprintln!("Sovpet 切换文字回复失败：{error:#}");
                     }
                 })
                 .detach();
@@ -89,7 +90,7 @@ fn resize_composer(
     let kind = Kind::Composer { rows };
     let pane = pet.update(cx, |pet, _, _| {
         let pane = pet.pane.as_mut()?;
-        if pane.window != source.into() || pane.kind == kind {
+        if pane.window != source.into() || !pane.kind.is_composer() || pane.kind == kind {
             return None;
         }
         pane.kind = kind;
@@ -107,28 +108,38 @@ fn finish(
     send: bool,
     cx: &mut AsyncApp,
 ) -> Result<()> {
-    let Ok(show_reply) = pet.update(cx, |pet, _, cx| {
-        if !pet.pane.is_some_and(|pane| pane.window == source) {
-            return false; // Closed, hidden, locked, or superseded.
+    let Ok(Some(mut pane)) = pet.update(cx, |pet, _, cx| {
+        // Ignore events from a closed or superseded input, including repeated
+        // sends after this very window has already become the reply.
+        let pane = pet
+            .pane
+            .filter(|pane| pane.window == source && pane.kind.is_composer())?;
+        if !send || !pet.motion.visible || !pet.motion.unlocked {
+            pet.dismiss_chat(cx);
+            return None;
         }
-        pet.dismiss_chat(cx);
-        send && pet.motion.visible && pet.motion.unlocked
+        Some(pane)
     }) else {
-        return Ok(()); // Pet already exited.
-    };
-    if !show_reply {
         return Ok(());
+    };
+    let switched = source.update(cx, |_, window, cx| {
+        if !window.is_window_active() {
+            // The user switched away before the queued send arrived.
+            window.remove_window();
+            return false;
+        }
+        // Keep the same HWND and existing foreground focus. Only the view
+        // changes, so the reply can handle Esc without a global binding.
+        window.replace_root(cx, Reply::new);
+        window.set_window_title("Sovpet · 回复");
+        true
+    })?;
+    if switched {
+        pane.kind = Kind::Reply;
+        pet.update(cx, |pet, _, _| pet.pane = Some(pane))?;
+        pane.follow(pet.into(), cx)?;
     }
-    let window =
-        cx.update(|cx| cx.open_window(options(Kind::Reply, cx), |_, cx| cx.new(|_| Reply)))??;
-    show(
-        pet,
-        Pane {
-            window: window.into(),
-            kind: Kind::Reply,
-        },
-        cx,
-    )
+    Ok(())
 }
 
 fn show(pet: WindowHandle<Pet>, pane: Pane, cx: &mut AsyncApp) -> Result<()> {
@@ -145,17 +156,13 @@ fn show(pet: WindowHandle<Pet>, pane: Pane, cx: &mut AsyncApp) -> Result<()> {
 
 fn options(kind: Kind, cx: &App) -> WindowOptions {
     let (width, height) = kind.size();
-    let title = match kind {
-        Kind::Composer { .. } => "Sovpet · 聊一聊",
-        Kind::Reply => "Sovpet · 回复",
-    };
     WindowOptions {
         window_bounds: Some(WindowBounds::centered(
             size(px(width as f32), px(height as f32)),
             cx,
         )),
         titlebar: Some(TitlebarOptions {
-            title: Some(title.into()),
+            title: Some("Sovpet · 聊一聊".into()),
             // WS_POPUP already removes the frame; GPUI's custom titlebar
             // mode would inset the client area by invisible frame space.
             ..Default::default()
@@ -171,45 +178,42 @@ fn options(kind: Kind, cx: &App) -> WindowOptions {
     }
 }
 
-struct Reply;
+struct Reply {
+    focus: FocusHandle,
+}
+
+impl Reply {
+    fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let focus = cx.focus_handle();
+        focus.focus(window);
+        cx.observe_window_activation(window, |_, window, _| {
+            if !window.is_window_active() {
+                window.remove_window();
+            }
+        })
+        .detach();
+        Self { focus }
+    }
+}
 
 impl Render for Reply {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         chat_frame::surface()
+            .track_focus(&self.focus)
+            .on_key_down(|event, window, cx| {
+                if event.keystroke.key == "escape" && !event.keystroke.modifiers.modified() {
+                    window.remove_window();
+                    cx.stop_propagation();
+                }
+            })
             .border_1()
             .border_color(rgba(0xffffff22))
-            .px_3()
-            .py_2()
+            .px(px(14.))
             .flex()
-            .flex_col()
-            .gap_1()
+            .items_center()
+            .text_size(px(15.))
             .text_color(rgb(0xf3f6f5))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .child(
-                        div()
-                            .text_sm()
-                            .text_color(rgb(0xc2c8d1))
-                            .child("Sovpet · 本地示例"),
-                    )
-                    .child(
-                        div()
-                            .id("dismiss-reply")
-                            .px_2()
-                            .py_1()
-                            .text_sm()
-                            .rounded_md()
-                            .cursor_pointer()
-                            .text_color(rgb(0xdde2ea))
-                            .hover(|style| style.bg(rgba(0xffffff19)))
-                            .on_click(|_, window, _| window.remove_window())
-                            .child("关闭"),
-                    ),
-            )
-            .child(div().text_base().child("听到了，我在呢。"))
+            .child("听到了，我在呢。")
     }
 }
 
@@ -230,9 +234,9 @@ mod tests {
             UI::{
                 HiDpi::GetDpiForWindow,
                 WindowsAndMessaging::{
-                    GWL_EXSTYLE, GetClientRect, GetForegroundWindow, GetWindowLongW, MA_NOACTIVATE,
-                    SendMessageW, WM_CHAR, WM_KEYDOWN, WM_MOUSEACTIVATE, WM_WTSSESSION_CHANGE,
-                    WS_EX_NOACTIVATE, WTS_SESSION_LOCK, WTS_SESSION_UNLOCK,
+                    GetClientRect, GetForegroundWindow, SendMessageW, WA_ACTIVE, WA_INACTIVE,
+                    WM_ACTIVATE, WM_CHAR, WM_KEYDOWN, WM_WTSSESSION_CHANGE, WTS_SESSION_LOCK,
+                    WTS_SESSION_UNLOCK,
                 },
             },
         },
@@ -322,6 +326,55 @@ mod tests {
         Ok(())
     }
 
+    async fn activate_for_test(window: AnyWindowHandle, cx: &mut AsyncApp) -> Result<HWND> {
+        let hwnd = native(window, cx)?;
+        // Window-local notification only. A programmatic test launch may not
+        // be allowed to become the foreground app by Windows.
+        unsafe { SendMessageW(hwnd, WM_ACTIVATE, Some(WPARAM(WA_ACTIVE as usize)), None) };
+        wait_for(cx, "chat active", |cx| {
+            window
+                .update(cx, |_, window, _| window.is_window_active())
+                .unwrap_or(false)
+        })
+        .await?;
+        Ok(hwnd)
+    }
+
+    fn send_text(hwnd: HWND, ch: char) {
+        unsafe {
+            SendMessageW(hwnd, WM_CHAR, Some(WPARAM(ch as usize)), Some(LPARAM(1)));
+            SendMessageW(
+                hwnd,
+                WM_KEYDOWN,
+                Some(WPARAM(0x0d)),
+                Some(LPARAM(0x001c0001)),
+            );
+        }
+    }
+
+    fn escape(hwnd: HWND) {
+        unsafe {
+            SendMessageW(
+                hwnd,
+                WM_KEYDOWN,
+                Some(WPARAM(0x1b)),
+                Some(LPARAM(0x00010001)),
+            )
+        };
+    }
+
+    async fn reopen_and_send(pet: WindowHandle<Pet>, cx: &mut AsyncApp) -> Result<HWND> {
+        open(pet, cx)?;
+        let pane = |cx: &AsyncApp| pet.read_with(cx, |pet, _| pet.pane).ok().flatten();
+        let hwnd = activate_for_test(pane(cx).unwrap().window, cx).await?;
+        send_text(hwnd, '好');
+        wait_for(cx, "reply after reopen", |cx| {
+            pane(cx).is_some_and(|pane| pane.kind == Kind::Reply)
+        })
+        .await?;
+        Ok(hwnd)
+    }
+
     async fn exercise(pet: WindowHandle<Pet>, cx: &mut AsyncApp) -> Result<()> {
         let pane = |cx: &AsyncApp| pet.read_with(cx, |pet, _| pet.pane).ok().flatten();
         wait_for(cx, "unlocked, visible pet", |cx| {
@@ -338,7 +391,7 @@ mod tests {
             pane(cx).is_some_and(|current| current.window == input.window),
             "opening chat twice replaced the composer"
         );
-        let input_hwnd = native(input.window, cx)?;
+        let input_hwnd = activate_for_test(input.window, cx).await?;
         check_rounded_corners(input_hwnd, composer_bounds(input_hwnd, 1)?)?;
         // Talk only to windows owned by this test. WM_CHAR exercises text delivery,
         // not an actual IME; candidate selection is a separate manual check.
@@ -375,40 +428,34 @@ mod tests {
             })
             .await?;
         }
-        unsafe {
-            SendMessageW(
-                input_hwnd,
-                WM_CHAR,
-                Some(WPARAM('好' as usize)),
-                Some(LPARAM(1)),
-            );
-            SendMessageW(
-                input_hwnd,
-                WM_KEYDOWN,
-                Some(WPARAM(0x0d)),
-                Some(LPARAM(0x001c0001)),
-            );
-        }
+        let foreground = unsafe { GetForegroundWindow() };
+        send_text(input_hwnd, '好');
         wait_for(cx, "reply after Enter", |cx| {
             pane(cx).is_some_and(|pane| pane.kind == Kind::Reply)
         })
         .await?;
         let reply = native(pane(cx).unwrap().window, cx)?;
+        ensure!(reply == input_hwnd, "send opened a new native window");
+        ensure!(
+            unsafe { GetForegroundWindow() } == foreground,
+            "send changed foreground"
+        );
+        ensure!(input.window.update(cx, |_, window, _| {
+            window.root::<Reply>().flatten().is_some()
+        })?);
         check_rounded_corners(reply, pane_bounds(reply, Kind::Reply)?)?;
-        ensure!(unsafe { GetWindowLongW(reply, GWL_EXSTYLE) } as u32 & WS_EX_NOACTIVATE.0 != 0);
+        escape(reply);
+        wait_for(cx, "Esc dismisses reply", |cx| pane(cx).is_none()).await?;
         ensure!(
-            unsafe { GetForegroundWindow() } != reply,
-            "bubble took foreground"
-        );
-        ensure!(
-            unsafe { SendMessageW(reply, WM_MOUSEACTIVATE, None, None) }.0
-                == MA_NOACTIVATE as isize
-        );
-        ensure!(
-            native(input.window, cx).is_err(),
-            "input still open after send"
+            native(pet.into(), cx).is_ok(),
+            "closing the reply closed the pet"
         );
 
+        let reply = reopen_and_send(pet, cx).await?;
+        unsafe { SendMessageW(reply, WM_ACTIVATE, Some(WPARAM(WA_INACTIVE as usize)), None) };
+        wait_for(cx, "deactivation dismisses reply", |cx| pane(cx).is_none()).await?;
+
+        reopen_and_send(pet, cx).await?;
         pet.read_with(cx, |pet, _| pet.tray.hide_pet())?;
         wait_for(cx, "hide dismisses reply", |cx| {
             pane(cx).is_none()
@@ -423,18 +470,34 @@ mod tests {
 
         open(pet, cx)?;
         let input_hwnd = native(pane(cx).unwrap().window, cx)?;
-        unsafe {
-            SendMessageW(
-                input_hwnd,
-                WM_KEYDOWN,
-                Some(WPARAM(0x1b)),
-                Some(LPARAM(0x00010001)),
-            );
-        }
+        escape(input_hwnd);
         wait_for(cx, "Esc dismisses input", |cx| pane(cx).is_none()).await?;
         ensure!(
             native(pet.into(), cx).is_ok(),
             "closing the editor closed the pet"
+        );
+
+        open(pet, cx)?;
+        let source = pane(cx).unwrap().window;
+        let input_hwnd = activate_for_test(source, cx).await?;
+        unsafe {
+            SendMessageW(
+                input_hwnd,
+                WM_ACTIVATE,
+                Some(WPARAM(WA_INACTIVE as usize)),
+                None,
+            )
+        };
+        wait_for(cx, "input loses focus before queued send", |cx| {
+            source
+                .update(cx, |_, window, _| !window.is_window_active())
+                .unwrap_or(false)
+        })
+        .await?;
+        finish(pet, source, true, cx)?;
+        ensure!(
+            pane(cx).is_none(),
+            "late send reopened chat after deactivation"
         );
 
         open(pet, cx)?;

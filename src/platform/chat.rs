@@ -14,10 +14,10 @@ use windows::{
         UI::{
             Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass},
             WindowsAndMessaging::{
-                GWL_EXSTYLE, GWL_STYLE, GetWindowLongW, HWND_TOPMOST, MA_NOACTIVATE,
-                SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOOWNERZORDER, SWP_NOZORDER, SWP_SHOWWINDOW,
-                SetForegroundWindow, SetWindowPos, WM_DISPLAYCHANGE, WM_MOUSEACTIVATE,
-                WM_NCDESTROY, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
+                GWL_EXSTYLE, GWL_STYLE, GetWindowLongW, HWND_TOPMOST, SWP_FRAMECHANGED,
+                SWP_NOACTIVATE, SWP_NOOWNERZORDER, SWP_NOZORDER, SWP_SHOWWINDOW,
+                SetForegroundWindow, SetWindowPos, WM_DISPLAYCHANGE, WM_NCDESTROY,
+                WS_EX_TOOLWINDOW, WS_POPUP,
             },
         },
     },
@@ -47,7 +47,7 @@ impl Kind {
                 let extra = rows.clamp(1, COMPOSER_MAX_ROWS) as i32 - 1;
                 (300, 46 + extra * COMPOSER_LINE_HEIGHT)
             }
-            Self::Reply => (280, 86),
+            Self::Reply => (200, 44),
         }
     }
 }
@@ -60,23 +60,17 @@ pub(crate) struct Pane {
 
 impl Pane {
     pub(crate) fn show(self, pet: AnyWindowHandle, cx: &mut AsyncApp) -> Result<()> {
+        debug_assert!(self.kind.is_composer());
         let native = self.window.update(cx, |_, window, _| hwnd(window))??;
         let extended = unsafe { GetWindowLongW(native, GWL_EXSTYLE) } as u32;
-        let no_activate = self.kind == Kind::Reply;
         set_style(native, GWL_STYLE, WS_POPUP.0)?;
-        set_style(
-            native,
-            GWL_EXSTYLE,
-            extended | WS_EX_TOOLWINDOW.0 | if no_activate { WS_EX_NOACTIVATE.0 } else { 0 },
-        )?;
-        unsafe { SetWindowSubclass(native, Some(on_message), 1, usize::from(no_activate)).ok()? };
+        set_style(native, GWL_EXSTYLE, extended | WS_EX_TOOLWINDOW.0)?;
+        unsafe { SetWindowSubclass(native, Some(on_message), 1, 0).ok()? };
         self.position(native, pet, cx, true)?;
-        if !no_activate {
-            // This is called only after an explicit click. GPUI 0.2.2's
-            // activate_window injects a global Alt keystroke; don't use it.
-            // If Windows denies activation, clicking the composer still focuses it.
-            let _ = unsafe { SetForegroundWindow(native) };
-        }
+        // This is called only after an explicit click. GPUI 0.2.2's
+        // activate_window injects a global Alt keystroke; don't use it.
+        // If Windows denies activation, clicking the composer still focuses it.
+        let _ = unsafe { SetForegroundWindow(native) };
         Ok(())
     }
 
@@ -195,13 +189,12 @@ unsafe extern "system" fn on_message(
     wparam: WPARAM,
     lparam: LPARAM,
     id: usize,
-    no_activate: usize,
+    _data: usize,
 ) -> LRESULT {
     match message {
         // The pet's display listener repositions both windows. Suppress GPUI's
         // ShowWindow(SW_SHOWNORMAL) path, which may activate a moved popup.
         WM_DISPLAYCHANGE => return LRESULT(0),
-        WM_MOUSEACTIVATE if no_activate != 0 => return LRESULT(MA_NOACTIVATE as isize),
         WM_NCDESTROY => unsafe {
             let _ = RemoveWindowSubclass(window, Some(on_message), id);
         },
@@ -242,7 +235,7 @@ mod tests {
         let work = rect(0, 0, 600, 200);
         assert_eq!(
             anchored_rect(rect(400, 20, 592, 212), work, Kind::Reply.size(), 96),
-            rect(112, 73, 392, 159)
+            rect(192, 94, 392, 138)
         );
         let work = rect(800, 15, 950, 150);
         assert_eq!(
