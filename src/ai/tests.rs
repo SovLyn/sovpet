@@ -174,6 +174,96 @@ fn manual_send_does_not_return_busy_while_cancelled_greeting_unwinds() {
     assert_eq!(listener.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
 }
 
+#[test]
+fn memory_uses_one_bounded_turn_and_never_crosses_into_images_or_errors() {
+    use crate::memory::{Change, Context, History, Store};
+    let _guard = WORKER_TESTS.lock().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::test(dir.path());
+    let revision = store.apply(0, Change::Enable(true), 1).unwrap().revision;
+    let context = || {
+        let mut history = History::default();
+        for i in 0..8 {
+            history.push(format!("问题 {i}"), format!("回答 {i}"));
+        }
+        Some(Context {
+            store: store.clone(),
+            revision,
+            history,
+            facts: vec!["叫我芽芽".into()],
+        })
+    };
+    let listener = loopback::listen();
+    let mode = Mode::Loopback(listener.local_addr().unwrap().port());
+    let text = "我不喝咖啡";
+    let rx = send(mode, text.into(), None, context());
+    let (stream, data) = loopback::accept_request(&listener).unwrap();
+    let msgs = data["messages"].as_array().unwrap();
+    assert_eq!(msgs.len(), 14);
+    assert_eq!(data["max_tokens"], 512);
+    assert_eq!(data["response_format"], json!({"type":"json_object"}));
+    assert_eq!(msgs[0]["role"], "system");
+    assert!(!msgs[0]["content"].as_str().unwrap().contains("叫我芽芽"));
+    for (i, pair) in msgs[1..13].chunks(2).enumerate() {
+        assert_eq!(pair[0]["role"], "user");
+        assert_eq!(
+            serde_json::from_str::<Value>(pair[0]["content"].as_str().unwrap()).unwrap(),
+            json!({"input":format!("问题 {}",i+2)})
+        );
+        assert_eq!(
+            pair[1],
+            json!({"role":"assistant","content":format!("回答 {}",i+2)})
+        );
+    }
+    assert_eq!(
+        serde_json::from_str::<Value>(msgs[13]["content"].as_str().unwrap()).unwrap(),
+        json!({"input":text,"facts":["叫我芽芽"]})
+    );
+    let result = json!({"reply":"喝杯茶吧。","memories":[{"kind":"preference","topic":"咖啡","text":text},{"kind":"name","topic":"称呼","text":"叫我芽芽"}]});
+    let body = json!({"choices":[{"message":{"content":result.to_string()}}]});
+    loopback::respond(stream, 200, &body.to_string()).unwrap();
+    let response = rx.recv_blocking().unwrap();
+    assert_eq!(response.text, "喝杯茶吧。");
+    assert_eq!(response.remembered.unwrap().candidates.len(), 1);
+    // Worker has no authority to save a response that the UI may discard.
+    assert!(store.apply(0, Change::Read, 2).unwrap().facts.is_empty());
+    for raw in [
+        r#"{"reply":"正文","memories":"wrong"}"#,
+        r#"{"reply":"正文","memories":[{"kind":"#,
+    ] {
+        let rx = send(mode, text.into(), None, context());
+        let (stream, _) = loopback::accept_request(&listener).unwrap();
+        let body = json!({"choices":[{"message":{"content":raw}}]});
+        loopback::respond(stream, 200, &body.to_string()).unwrap();
+        let result = rx.recv_blocking().unwrap();
+        assert_eq!(result.text, "正文");
+        assert!(result.remembered.unwrap().candidates.is_empty());
+    }
+    let png = synthetic_png(45);
+    let rx = send(mode, text.into(), Some(png.clone()), context());
+    let (stream, data) = loopback::accept_request(&listener).unwrap();
+    assert_png_turn(&data, Some(text), &png);
+    loopback::respond(stream, 200, &body.to_string()).unwrap();
+    assert!(rx.recv_blocking().unwrap().remembered.is_none());
+    let rx = send(mode, text.into(), None, context());
+    let (stream, _) = loopback::accept_request(&listener).unwrap();
+    loopback::respond(stream, 429, "private").unwrap();
+    let result = rx.recv_blocking().unwrap();
+    assert_eq!(result.text, "请求太频繁，稍后再聊吧。");
+    assert!(result.remembered.is_none());
+    let rx = send(mode, text.into(), None, context());
+    let (stream, _) = loopback::accept_request(&listener).unwrap();
+    store.apply(revision, Change::Enable(false), 3).unwrap();
+    loopback::respond(stream, 200, &body.to_string()).unwrap();
+    let late = rx.recv_blocking().unwrap();
+    assert!(late.remembered.is_none() && late.text.contains("记忆状态"));
+    let result = send(mode, text.into(), None, context())
+        .recv_blocking()
+        .unwrap();
+    assert!(result.remembered.is_none() && result.text.contains("记忆状态"));
+    assert_eq!(listener.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
+}
+
 fn synthetic_png(red: u8) -> Arc<[u8]> {
     let mut bytes = Vec::new();
     PngEncoder::new(&mut bytes)
@@ -395,7 +485,7 @@ fn cancelling_while_preparing_png_never_connects() {
     let listener = loopback::listen();
     let port = listener.local_addr().unwrap().port();
     let png = synthetic_png(17);
-    let (tx, rx) = async_channel::bounded(1);
+    let (tx, rx) = async_channel::bounded::<String>(1);
     let result = run(&tx, move || {
         let prepared = loopback::prepare_local(port, "", Some(&png), Some("dummy")).unwrap();
         drop(rx);
@@ -410,7 +500,7 @@ fn cancellation_before_exchange_never_connects() {
     let listener = loopback::listen();
     let port = listener.local_addr().unwrap().port();
     let (client, request) = loopback::prepare_local(port, "取消", None, Some("dummy")).unwrap();
-    let (tx, rx) = async_channel::bounded(1);
+    let (tx, rx) = async_channel::bounded::<String>(1);
     drop(rx);
     assert_eq!(execute(&tx, client, request, TIMEOUT), Err("已取消。"));
     assert_eq!(listener.accept().unwrap_err().kind(), ErrorKind::WouldBlock);

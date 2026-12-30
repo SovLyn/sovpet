@@ -8,8 +8,10 @@ mod breath;
 mod chat;
 mod chat_frame;
 mod chat_input;
+mod journal;
 #[cfg(test)]
 mod manual_lock;
+mod memory_panel;
 mod motion;
 
 use std::sync::Arc;
@@ -70,6 +72,8 @@ struct Pet {
     absence: absence::Absence,
     asides: aside::Asides,
     mode: Mode,
+    journal: gpui::Entity<journal::Journal>,
+    memory_panel: Option<WindowHandle<memory_panel::Panel>>,
     pane: Option<platform::chat::Pane>,
     picker: Option<platform::capture::Picker>,
     tray: Tray,
@@ -139,6 +143,12 @@ impl Pet {
         }
     }
 
+    fn close_memory_panel(&mut self, cx: &mut App) {
+        if let Some(panel) = self.memory_panel.take() {
+            let _ = panel.update(cx, |_, window, _| window.remove_window());
+        }
+    }
+
     fn session_changed(
         &mut self,
         handle: WindowHandle<Pet>,
@@ -154,6 +164,7 @@ impl Pet {
             Transition::Pause => {
                 self.motion.unlocked = false;
                 self.reset_motion(cx);
+                self.close_memory_panel(cx);
                 self.dismiss_chat(cx);
                 self.sync_asides(handle, cx);
             }
@@ -247,11 +258,22 @@ fn render_image(mut pixels: RgbaImage) -> Arc<RenderImage> {
 }
 
 pub fn open(cx: &mut App, skin: Skin, mode: Mode) -> Result<()> {
+    open_with_store(cx, skin, mode, crate::memory::Store::local())
+}
+
+fn open_with_store(
+    cx: &mut App,
+    skin: Skin,
+    mode: Mode,
+    store: crate::memory::Store,
+) -> Result<()> {
     chat_input::bind_keys(cx);
     let (tray, events) = Tray::install(&skin.idle)?;
     let pet = Pet {
         tray,
         mode,
+        journal: journal::Journal::open(store, cx),
+        memory_panel: None,
         breath: skin.breathe.then(|| Breath::from_idle(&skin.idle)),
         idle: render_image(skin.idle),
         happy: skin.happy.map(render_image),
@@ -317,6 +339,12 @@ pub fn open(cx: &mut App, skin: Skin, mode: Mode) -> Result<()> {
                 cx.quit();
             } else {
                 let _ = handle.update(cx, |pet, _, cx| {
+                    if pet
+                        .memory_panel
+                        .is_some_and(|panel| !windows.contains(&panel.into()))
+                    {
+                        pet.memory_panel = None;
+                    }
                     if pet.pane.is_some_and(|pane| !windows.contains(&pane.window)) {
                         pet.picker = None;
                         pet.pane = None;
@@ -352,6 +380,7 @@ pub fn open(cx: &mut App, skin: Skin, mode: Mode) -> Result<()> {
                 Command::Quit => {
                     let _ = handle.update(cx, |pet, window, cx| {
                         pet.asides = aside::Asides::default();
+                        pet.close_memory_panel(cx);
                         pet.dismiss_chat(cx);
                         window.remove_window();
                     });
@@ -363,6 +392,22 @@ pub fn open(cx: &mut App, skin: Skin, mode: Mode) -> Result<()> {
                 }
                 Command::Hide => false,
                 Command::Toggle => !visible,
+                Command::Memory => {
+                    if unlocked && let Err(error) = memory_panel::open(handle, cx) {
+                        eprintln!("Sovpet 无法打开记忆页：{error:#}");
+                    }
+                    continue;
+                }
+                Command::NewConversation => {
+                    if unlocked {
+                        let _ = handle.update(cx, |pet, _, cx| {
+                            pet.dismiss_chat(cx);
+                            pet.journal.update(cx, |journal, cx| journal.reset(cx));
+                            pet.sync_asides(handle, cx);
+                        });
+                    }
+                    continue;
+                }
                 Command::Chat { restore } => {
                     if !unlocked || (!visible && !restore) {
                         continue;
@@ -395,6 +440,7 @@ fn set_pet_visible(
     handle.update(cx, |pet, _, cx| {
         pet.motion.visible = visible;
         if !visible {
+            pet.close_memory_panel(cx);
             pet.dismiss_chat(cx);
         }
         pet.reset_motion(cx);

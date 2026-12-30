@@ -83,7 +83,10 @@ impl Pet {
     }
 
     fn asides_enabled(&self) -> bool {
-        self.motion.visible && self.motion.unlocked && !self.tray.quiet()
+        self.motion.visible
+            && self.motion.unlocked
+            && self.memory_panel.is_none()
+            && !self.tray.quiet()
     }
 
     fn ready_for_aside(&self) -> bool {

@@ -8,6 +8,8 @@ mod ai;
 #[cfg(windows)]
 mod desktop;
 #[cfg(windows)]
+mod memory;
+#[cfg(windows)]
 mod platform;
 #[cfg(windows)]
 mod skin;

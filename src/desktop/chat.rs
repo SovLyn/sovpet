@@ -27,11 +27,12 @@ const REPLY_FONT: f32 = 15.;
 const REPLY_PADDING: f32 = 14.;
 
 pub(super) fn open(pet: WindowHandle<Pet>, cx: &mut AsyncApp) -> Result<()> {
-    let (available, current, mode) = pet.read_with(cx, |pet, _| {
+    let (available, current, mode, with_memory) = pet.read_with(cx, |pet, cx| {
         (
             pet.motion.visible && pet.motion.unlocked && pet.picker.is_none(),
             pet.pane,
             pet.mode,
+            pet.journal.read(cx).enabled(),
         )
     })?;
     if !available {
@@ -44,6 +45,7 @@ pub(super) fn open(pet: WindowHandle<Pet>, cx: &mut AsyncApp) -> Result<()> {
         return Ok(());
     }
     pet.update(cx, |pet, _, cx| {
+        pet.close_memory_panel(cx);
         pet.dismiss_aside(cx);
         pet.dismiss_chat(cx);
     })?;
@@ -60,7 +62,7 @@ pub(super) fn open(pet: WindowHandle<Pet>, cx: &mut AsyncApp) -> Result<()> {
                     #[cfg(test)]
                     Mode::Loopback(_) => true,
                 };
-                Composer::new(cloud, cx)
+                Composer::new(cloud, with_memory, cx)
             });
             input.update(cx, |input, cx| input.focus(window, cx));
             let mut last_kind = kind;
@@ -91,7 +93,7 @@ pub(super) fn open(pet: WindowHandle<Pet>, cx: &mut AsyncApp) -> Result<()> {
                     ComposerEvent::Cancelled => None,
                 };
                 cx.spawn(async move |cx| {
-                    if let Err(error) = finish(pet, composer_window, message, cx) {
+                    if let Err(error) = finish(pet, composer_window, message, with_memory, cx) {
                         eprintln!("Sovpet 切换文字回复失败：{error:#}");
                     }
                 })
@@ -150,9 +152,10 @@ fn finish(
     pet: WindowHandle<Pet>,
     source: AnyWindowHandle,
     message: Option<Turn>,
+    with_memory: bool,
     cx: &mut AsyncApp,
 ) -> Result<()> {
-    let Ok(Some((mut pane, mode, message))) = pet.update(cx, |pet, _, cx| {
+    let Ok(Some((mut pane, mode, message, journal))) = pet.update(cx, |pet, _, cx| {
         // Ignore events from a closed or superseded input, including repeated
         // sends after this very window has already become the reply.
         let pane = pet
@@ -164,7 +167,7 @@ fn finish(
             pet.dismiss_chat(cx);
             return None;
         };
-        Some((pane, pet.mode, message))
+        Some((pane, pet.mode, message, pet.journal.clone()))
     }) else {
         return Ok(());
     };
@@ -184,12 +187,26 @@ fn finish(
             match mode {
                 Mode::Local => {}
                 Mode::InvalidConfig => reply.text = "云端配置有误。".into(),
-                _ => reply.wait(
-                    pet,
-                    source,
-                    ai::request(mode, message.text, message.png),
-                    cx,
-                ),
+                // A startup read or an in-flight toggle may have completed after
+                // the composer showed the user which data would be attached.
+                _ if message.png.is_none()
+                    && (journal.read(cx).busy || journal.read(cx).enabled() != with_memory) =>
+                {
+                    reply.text = "记忆状态有变化，请重新打开聊天后再发。".into();
+                }
+                _ => {
+                    let context = if message.png.is_none() {
+                        journal.read(cx).request(&message.text)
+                    } else {
+                        None
+                    };
+                    reply.wait(
+                        pet,
+                        source,
+                        ai::send(mode, message.text, message.png, context),
+                        cx,
+                    );
+                }
             }
             reply
         });
@@ -288,21 +305,22 @@ impl Reply {
         }
     }
 
-    fn wait(
+    fn wait<T: Into<ai::Answer> + 'static>(
         &mut self,
         pet: WindowHandle<Pet>,
         source: AnyWindowHandle,
-        response: async_channel::Receiver<String>,
+        response: async_channel::Receiver<T>,
         cx: &mut Context<Self>,
     ) {
         self.text = "…".into();
         // Dropping the view cancels this task and closes the sole receiver.
         // A result already queued on the UI loop can only update its own view.
         self.pending = Some(cx.spawn(async move |this, cx| {
-            let text = response
+            let answer = response
                 .recv()
                 .await
-                .unwrap_or_else(|_| "暂时无法发送。".into());
+                .map(Into::into)
+                .unwrap_or_else(|_| String::from("暂时无法发送。").into());
             let Ok(true) = pet.read_with(cx, |pet, _| {
                 pet.motion.visible
                     && pet.motion.unlocked
@@ -312,19 +330,29 @@ impl Reply {
             }) else {
                 return;
             };
-            let Ok(Ok(kind)) = source.update(cx, |_, window, cx| {
+            let Ok(Ok(Some(kind))) = source.update(cx, |_, window, cx| {
                 this.update(cx, |reply, cx| {
                     if !window.is_window_active() {
                         window.remove_window();
-                        return Kind::Reply;
+                        return None;
                     }
-                    reply.text = text.into();
+                    reply.text = answer.text.clone().into();
                     cx.notify();
-                    reply.kind(window)
+                    Some(reply.kind(window))
                 })
             }) else {
                 return;
             };
+            // A cancelled, replaced or stale pane must not append a turn or
+            // resurrect a fact. Only a successfully displayed answer gets here.
+            if let Some(turn) = answer.remembered {
+                let _ = pet.update(cx, |pet, _, cx| {
+                    if pet.pane.is_some_and(|p| p.window == source) {
+                        pet.journal
+                            .update(cx, |state, cx| state.complete(turn, answer.text, cx));
+                    }
+                });
+            }
             if resize(pet, source, kind, cx).is_err() {
                 eprintln!("Sovpet 调整回复尺寸失败。");
             }
@@ -405,6 +433,7 @@ impl Render for Reply {
 #[cfg(test)]
 mod tests {
     mod asides;
+    mod memory;
     mod recovery;
     mod returns;
 
@@ -745,6 +774,7 @@ mod tests {
                 text: "迟到".into(),
                 png: None,
             }),
+            false,
             cx,
         )?;
         ensure!(pane(cx).is_none(), "old send resurfaced after restore");
@@ -782,6 +812,7 @@ mod tests {
                 text: "迟到".into(),
                 png: None,
             }),
+            false,
             cx,
         )?;
         ensure!(

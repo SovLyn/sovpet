@@ -15,6 +15,8 @@ pub enum Command {
     Hide,
     Toggle,
     Chat { restore: bool },
+    NewConversation,
+    Memory,
     QuietChanged,
     Quit,
 }
@@ -31,10 +33,12 @@ impl Tray {
         let thumbnail = imageops::resize(image, 32, 32, imageops::FilterType::Triangle);
         let icon = Icon::from_rgba(thumbnail.into_raw(), 32, 32)?;
         let chat = MenuItem::with_id("chat", "聊一聊", true, None);
+        let new_conversation = MenuItem::with_id("new", "新对话", true, None);
+        let memory = MenuItem::with_id("memory", "记忆…", true, None);
         let toggle = MenuItem::with_id("toggle", "显示 / 隐藏", true, None);
         let quiet = CheckMenuItem::with_id("quiet", "勿扰（暂停主动搭话）", true, false, None);
         let quit = MenuItem::with_id("quit", "退出 Sovpet", true, None);
-        let menu = Menu::with_items(&[&chat, &toggle, &quiet, &quit])?;
+        let menu = Menu::with_items(&[&chat, &new_conversation, &memory, &toggle, &quiet, &quit])?;
         let icon = TrayIconBuilder::new()
             .with_icon(icon)
             .with_tooltip("Sovpet · 左键显示 / 隐藏，右键菜单")
@@ -49,6 +53,8 @@ impl Tray {
         MenuEvent::set_event_handler(Some(Arc::new(move |event| {
             let command = match event.id.as_ref() {
                 "chat" => Command::Chat { restore: true },
+                "new" => Command::NewConversation,
+                "memory" => Command::Memory,
                 "toggle" => Command::Toggle,
                 "quiet" => Command::QuietChanged,
                 "quit" => Command::Quit,
@@ -93,6 +99,11 @@ impl Tray {
 
     pub fn hide_pet(&self) {
         let _ = self.commands.try_send(Command::Hide);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn command_for_test(&self, command: Command) {
+        self.commands.try_send(command).unwrap();
     }
 
     #[cfg(test)]

@@ -1,13 +1,16 @@
 // SPDX-License-Identifier: LicenseRef-MITNC-1.1
 // Rights-Reserved: TDM reserved under EU 2019/790 Art. 4(3), subject to LICENSE
 
-//! Single-turn manual chat and opt-in return greetings. No transcript, retries or idle runtime.
+//! Manual chat and opt-in greetings. Only an enabled, text-only turn may use memory.
+
+mod conversation;
+pub(crate) use conversation::{Answer, Remembered, send};
 
 use std::{
     fs::File,
     io::{ErrorKind, Read},
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::Mutex,
     time::{Duration, Instant},
 };
 
@@ -16,6 +19,8 @@ use base64::{display::Base64Display, engine::general_purpose::STANDARD};
 use reqwest::{Client, Request};
 use serde::{Deserialize, Serialize, Serializer};
 use serde_json::{Value, json};
+#[cfg(test)]
+use std::sync::Arc;
 
 pub(crate) const INPUT_LIMIT: usize = 2_000;
 const ENDPOINT: &str = "https://api.deepseek.com/chat/completions";
@@ -108,6 +113,7 @@ static IN_FLIGHT: Mutex<()> = Mutex::new(());
 
 // The caller supplies only an approved, size-checked PNG. The reply view owns
 // the only receiver; closing it prevents a pending send or interrupts HTTP.
+#[cfg(test)]
 pub(crate) fn request(mode: Mode, message: String, png: Option<Arc<[u8]>>) -> Receiver<String> {
     spawn_request(move || {
         prepare(mode, |client, key| {
@@ -158,15 +164,16 @@ pub(crate) fn greeting(mode: Mode, away: Away, hour: u16) -> Receiver<String> {
     })
 }
 
+#[cfg(test)]
 fn spawn_request(
     prepare: impl FnOnce() -> Result<(Client, Request), &'static str> + Send + 'static,
 ) -> Receiver<String> {
     spawn_worker(move |tx| Some(run(tx, prepare).unwrap_or_else(String::from)))
 }
 
-fn spawn_worker(
-    work: impl FnOnce(&Sender<String>) -> Option<String> + Send + 'static,
-) -> Receiver<String> {
+fn spawn_worker<T: Send + 'static>(
+    work: impl FnOnce(&Sender<T>) -> Option<T> + Send + 'static,
+) -> Receiver<T> {
     let (tx, rx) = async_channel::bounded(1);
     let _ = std::thread::Builder::new()
         .name("sovpet-chat".into())
@@ -178,8 +185,8 @@ fn spawn_worker(
     rx
 }
 
-fn run(
-    tx: &Sender<String>,
+fn run<T>(
+    tx: &Sender<T>,
     prepare: impl FnOnce() -> Result<(Client, Request), &'static str>,
 ) -> Result<String, &'static str> {
     // Reject concurrent manual sends as before. Only a cancelled greeting can
@@ -211,7 +218,9 @@ fn client_builder() -> reqwest::ClientBuilder {
 #[derive(Serialize)]
 struct Completion<'a> {
     model: &'static str,
-    messages: [Message<'a>; 2],
+    messages: Vec<Message<'a>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    response_format: Option<Value>,
     thinking: Value,
     stream: bool,
     max_tokens: u16,
@@ -286,18 +295,31 @@ fn completion(
     max_tokens: u16,
     capacity: usize,
 ) -> Result<Request, &'static str> {
+    let messages = vec![
+        Message {
+            role: "system",
+            content: Content::Text(prompt),
+        },
+        Message {
+            role: "user",
+            content,
+        },
+    ];
+    encode(client, key, messages, max_tokens, capacity, None)
+}
+
+fn encode(
+    client: &Client,
+    key: &str,
+    messages: Vec<Message<'_>>,
+    max_tokens: u16,
+    capacity: usize,
+    response_format: Option<Value>,
+) -> Result<Request, &'static str> {
     let body = Completion {
         model: "deepseek-flash",
-        messages: [
-            Message {
-                role: "system",
-                content: Content::Text(prompt),
-            },
-            Message {
-                role: "user",
-                content,
-            },
-        ],
+        messages,
+        response_format,
         thinking: json!({"type": "disabled"}),
         stream: false,
         max_tokens,
@@ -314,8 +336,8 @@ fn completion(
         .map_err(|_| NETWORK_ERROR)
 }
 
-fn execute(
-    tx: &Sender<String>,
+fn execute<T>(
+    tx: &Sender<T>,
     client: Client,
     request: Request,
     timeout: Duration,

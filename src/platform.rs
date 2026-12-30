@@ -51,6 +51,20 @@ fn set_style(hwnd: HWND, index: WINDOW_LONG_PTR_INDEX, style: u32) -> Result<()>
     Ok(())
 }
 
+pub(crate) fn focus_panel(window: &Window) {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        IsIconic, SW_RESTORE, SetForegroundWindow, ShowWindow,
+    };
+    if let Ok(handle) = hwnd(window) {
+        unsafe {
+            if IsIconic(handle).as_bool() {
+                let _ = ShowWindow(handle, SW_RESTORE);
+            }
+            let _ = SetForegroundWindow(handle);
+        }
+    }
+}
+
 pub fn show_pet(handle: AnyWindowHandle, cx: &mut AsyncApp) -> Result<()> {
     let hwnd = handle.update(cx, |_, window, _| hwnd(window))??;
     // The window belongs to GPUI on this thread. Preserve its composition flags.

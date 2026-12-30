@@ -78,6 +78,8 @@ pub(super) enum ComposerEvent {
 pub(super) struct Composer {
     focus: FocusHandle,
     cloud: bool,
+    with_memory: bool,
+    correction: bool,
     attachment: Attachment,
     submitted: bool,
     text: String,
@@ -96,12 +98,14 @@ pub(super) struct Composer {
 impl EventEmitter<ComposerEvent> for Composer {}
 
 impl Composer {
-    pub(super) fn new(cloud: bool, cx: &mut Context<Self>) -> Self {
+    pub(super) fn new(cloud: bool, with_memory: bool, cx: &mut Context<Self>) -> Self {
         cx.on_release(|this, cx| this.attachment.clear(None, cx))
             .detach();
         Self {
             focus: cx.focus_handle(),
             cloud,
+            with_memory,
+            correction: false,
             attachment: Attachment::Empty,
             submitted: false,
             text: String::new(),
@@ -115,6 +119,17 @@ impl Composer {
             preferred_x: None,
             wheel_y: None,
         }
+    }
+
+    pub(super) fn correction(text: String, cx: &mut Context<Self>) -> Self {
+        let mut editor = Self::new(false, false, cx);
+        editor.correction = true;
+        editor.commit(0..0, &text);
+        editor
+    }
+
+    pub(super) fn corrected(&self) -> Option<String> {
+        self.marked.is_none().then(|| self.text.trim().to_owned())
     }
 
     pub(super) fn focus(&self, window: &mut Window, _cx: &mut App) {
@@ -217,7 +232,7 @@ impl Composer {
             && self.marked.is_none()
             && let Some(turn) = self.attachment.turn(sendable(&self.text))
         {
-            self.submitted = true;
+            self.submitted = !self.correction;
             cx.emit(ComposerEvent::Sent(turn));
         }
     }
@@ -687,6 +702,10 @@ impl Element for EditorLine {
                 let text = if placeholder {
                     if editor.attachment.has_preview() {
                         "选填问题，也可只发图…"
+                    } else if editor.correction {
+                        "输入纠正后的记忆…"
+                    } else if editor.cloud && editor.with_memory {
+                        "发送给 DeepSeek · 含记忆…"
                     } else if editor.cloud {
                         "发送给 DeepSeek…"
                     } else {
