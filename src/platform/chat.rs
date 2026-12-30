@@ -26,7 +26,7 @@ use windows::{
 
 use super::{fit, hwnd, set_style, window_dpi, window_rect, work_area};
 
-pub(crate) const COMPOSER_RADIUS: i32 = 12;
+pub(crate) const CHAT_RADIUS: i32 = 12;
 pub(crate) const COMPOSER_LINE_HEIGHT: i32 = 22;
 pub(crate) const COMPOSER_MAX_ROWS: usize = 3;
 
@@ -132,19 +132,17 @@ impl Pane {
                 )?;
             }
         }
-        if self.kind.is_composer() {
-            // The transparent corners must not intercept clicks in other apps.
-            round_composer(native)?;
-        }
+        // Neither surface should intercept clicks in its transparent corners.
+        round_pane(native)?;
         self.window.update(cx, |_, window, _| window.refresh())?;
         Ok(())
     }
 }
 
-fn round_composer(hwnd: HWND) -> Result<()> {
+fn round_pane(hwnd: HWND) -> Result<()> {
     let rect = window_rect(hwnd)?;
     let (width, height) = (rect.right - rect.left, rect.bottom - rect.top);
-    let diameter = ((2 * COMPOSER_RADIUS * window_dpi(hwnd)? + 48) / 96)
+    let diameter = ((2 * CHAT_RADIUS * window_dpi(hwnd)? + 48) / 96)
         .min(width)
         .min(height);
     let region = unsafe { CreateRoundRectRgn(0, 0, width, height, diameter, diameter) };

@@ -1,32 +1,32 @@
 // SPDX-License-Identifier: LicenseRef-MITNC-1.1
 // Rights-Reserved: TDM reserved under EU 2019/790 Art. 4(3), subject to LICENSE
 
-//! The input surface itself: no surrounding panel or animated chrome.
+//! Shared translucent chat surface and the composer's static outline.
 
 use gpui::{
-    Bounds, ContentMask, IntoElement, PathBuilder, Pixels, Window, canvas, div, linear_color_stop,
-    linear_gradient, point, prelude::*, px, rgb, rgba,
+    Bounds, ContentMask, Div, IntoElement, PathBuilder, Pixels, Window, canvas, div,
+    linear_color_stop, linear_gradient, point, prelude::*, px, rgb, rgba,
 };
 
-use crate::platform::chat::COMPOSER_RADIUS;
+use crate::platform::chat::CHAT_RADIUS;
+
+pub(super) fn surface() -> Div {
+    div()
+        .size_full()
+        .rounded(px(CHAT_RADIUS as f32))
+        .bg(rgba(0x23262bcc))
+}
 
 pub(super) fn background(over_limit: bool) -> impl IntoElement {
-    div()
-        .absolute()
-        .top_0()
-        .left_0()
-        .size_full()
-        .rounded(px(COMPOSER_RADIUS as f32))
-        .bg(rgba(0x23262bcc))
-        .child(
-            canvas(
-                |_, _, _| (),
-                move |bounds, (), window, _| {
-                    paint_border(bounds, over_limit, window);
-                },
-            )
-            .size_full(),
+    surface().absolute().top_0().left_0().child(
+        canvas(
+            |_, _, _| (),
+            move |bounds, (), window, _| {
+                paint_border(bounds, over_limit, window);
+            },
         )
+        .size_full(),
+    )
 }
 
 fn paint_border(bounds: Bounds<Pixels>, over_limit: bool, window: &mut Window) {
@@ -37,7 +37,7 @@ fn paint_border(bounds: Bounds<Pixels>, over_limit: bool, window: &mut Window) {
     if right <= left || bottom <= top {
         return;
     }
-    let r = (px(COMPOSER_RADIUS as f32) - inset)
+    let r = (px(CHAT_RADIUS as f32) - inset)
         .min((right - left) / 2.)
         .min((bottom - top) / 2.);
     let mut outline = PathBuilder::stroke(stroke);

@@ -6,11 +6,11 @@
 use anyhow::Result;
 use gpui::{
     AnyWindowHandle, App, AsyncApp, Context, TitlebarOptions, Window, WindowBackgroundAppearance,
-    WindowBounds, WindowHandle, WindowKind, WindowOptions, div, prelude::*, px, rgb, size,
+    WindowBounds, WindowHandle, WindowKind, WindowOptions, div, prelude::*, px, rgb, rgba, size,
 };
 
 use super::{
-    Pet,
+    Pet, chat_frame,
     chat_input::{Composer, ComposerEvent},
 };
 use crate::platform::chat::{Kind, Pane};
@@ -145,9 +145,9 @@ fn show(pet: WindowHandle<Pet>, pane: Pane, cx: &mut AsyncApp) -> Result<()> {
 
 fn options(kind: Kind, cx: &App) -> WindowOptions {
     let (width, height) = kind.size();
-    let (title, background) = match kind {
-        Kind::Composer { .. } => ("Sovpet · 聊一聊", WindowBackgroundAppearance::Transparent),
-        Kind::Reply => ("Sovpet · 回复", WindowBackgroundAppearance::Opaque),
+    let title = match kind {
+        Kind::Composer { .. } => "Sovpet · 聊一聊",
+        Kind::Reply => "Sovpet · 回复",
     };
     WindowOptions {
         window_bounds: Some(WindowBounds::centered(
@@ -156,13 +156,12 @@ fn options(kind: Kind, cx: &App) -> WindowOptions {
         )),
         titlebar: Some(TitlebarOptions {
             title: Some(title.into()),
-            // The composer is already borderless via WS_POPUP. GPUI's custom
-            // titlebar mode would inset its client area by invisible frame space.
-            appears_transparent: !kind.is_composer(),
+            // WS_POPUP already removes the frame; GPUI's custom titlebar
+            // mode would inset the client area by invisible frame space.
             ..Default::default()
         }),
         kind: WindowKind::PopUp,
-        window_background: background,
+        window_background: WindowBackgroundAppearance::Transparent,
         is_resizable: false,
         is_minimizable: false,
         is_movable: false,
@@ -176,17 +175,15 @@ struct Reply;
 
 impl Render for Reply {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        div()
-            .size_full()
-            .bg(rgb(0xf6fbf7))
+        chat_frame::surface()
             .border_1()
-            .border_color(rgb(0xa7c3ad))
+            .border_color(rgba(0xffffff22))
             .px_3()
             .py_2()
             .flex()
             .flex_col()
             .gap_1()
-            .text_color(rgb(0x203629))
+            .text_color(rgb(0xf3f6f5))
             .child(
                 div()
                     .flex()
@@ -195,7 +192,7 @@ impl Render for Reply {
                     .child(
                         div()
                             .text_sm()
-                            .text_color(rgb(0x3d624b))
+                            .text_color(rgb(0xc2c8d1))
                             .child("Sovpet · 本地示例"),
                     )
                     .child(
@@ -206,7 +203,8 @@ impl Render for Reply {
                             .text_sm()
                             .rounded_md()
                             .cursor_pointer()
-                            .hover(|style| style.bg(rgb(0xe2eee5)))
+                            .text_color(rgb(0xdde2ea))
+                            .hover(|style| style.bg(rgba(0xffffff19)))
                             .on_click(|_, window, _| window.remove_window())
                             .child("关闭"),
                     ),
@@ -290,14 +288,18 @@ mod tests {
     }
 
     fn composer_bounds(hwnd: HWND, rows: usize) -> Result<RECT> {
+        pane_bounds(hwnd, Kind::Composer { rows })
+    }
+
+    fn pane_bounds(hwnd: HWND, kind: Kind) -> Result<RECT> {
         let mut rect = RECT::default();
         unsafe { GetClientRect(hwnd, &mut rect)? };
         let dpi = unsafe { GetDpiForWindow(hwnd) } as i32;
-        let (width, height) = Kind::Composer { rows }.size();
+        let (width, height) = kind.size();
         let physical = |logical| (logical * dpi + 48) / 96;
         ensure!(
             rect.right == physical(width) && rect.bottom == physical(height),
-            "composer client area {}×{}; expected {}×{} for {rows} row(s) at {dpi} DPI",
+            "chat client area {}×{}; expected {}×{} at {dpi} DPI",
             rect.right,
             rect.bottom,
             physical(width),
@@ -306,7 +308,7 @@ mod tests {
         Ok(rect)
     }
 
-    fn check_composer_corners(hwnd: HWND, rect: RECT) -> Result<()> {
+    fn check_rounded_corners(hwnd: HWND, rect: RECT) -> Result<()> {
         let region = unsafe { CreateRectRgn(0, 0, 0, 0) };
         ensure!(!region.is_invalid(), "cannot allocate a test region");
         let region = unsafe { Owned::new(region) };
@@ -337,7 +339,7 @@ mod tests {
             "opening chat twice replaced the composer"
         );
         let input_hwnd = native(input.window, cx)?;
-        check_composer_corners(input_hwnd, composer_bounds(input_hwnd, 1)?)?;
+        check_rounded_corners(input_hwnd, composer_bounds(input_hwnd, 1)?)?;
         // Talk only to windows owned by this test. WM_CHAR exercises text delivery,
         // not an actual IME; candidate selection is a separate manual check.
         unsafe {
@@ -358,7 +360,7 @@ mod tests {
             })
             .await?;
         }
-        check_composer_corners(input_hwnd, composer_bounds(input_hwnd, 3)?)?;
+        check_rounded_corners(input_hwnd, composer_bounds(input_hwnd, 3)?)?;
         for rows in [3, 2, 1] {
             unsafe {
                 SendMessageW(
@@ -392,6 +394,7 @@ mod tests {
         })
         .await?;
         let reply = native(pane(cx).unwrap().window, cx)?;
+        check_rounded_corners(reply, pane_bounds(reply, Kind::Reply)?)?;
         ensure!(unsafe { GetWindowLongW(reply, GWL_EXSTYLE) } as u32 & WS_EX_NOACTIVATE.0 != 0);
         ensure!(
             unsafe { GetForegroundWindow() } != reply,
