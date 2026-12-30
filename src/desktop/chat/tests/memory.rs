@@ -117,6 +117,10 @@ async fn respond(
     let content = json!({"reply":text,"memories":items});
     let body = json!({"choices":[{"message":{"content":content.to_string()}}]});
     loopback::respond(stream, 200, &body.to_string())?;
+    wait_reply(pet, text, cx).await
+}
+
+async fn wait_reply(pet: WindowHandle<Pet>, text: &str, cx: &mut AsyncApp) -> Result<()> {
     wait_for(cx, "completed visible reply", |cx| {
         let Ok(Some(pane)) = pet.read_with(cx, |p, cx| p.pane.filter(|_| !p.journal.read(cx).busy))
         else {
@@ -184,6 +188,17 @@ async fn exercise(pet: WindowHandle<Pet>, server: &TcpListener, cx: &mut AsyncAp
     ensure!(
         body["messages"].as_array().unwrap().len() == 4 && last(&body)["facts"] == json!([input])
     );
+    // Replay only the displayed reply, not the previous model's candidates.
+    let assistant = &body["messages"][2];
+    ensure!(assistant["role"] == "assistant");
+    ensure!(
+        serde_json::from_str::<Value>(assistant["content"].as_str().unwrap())?
+            == json!({"reply":"记下了。","memories":[]})
+    );
+    loopback::respond(stream, 200, r#"{"choices":[{"message":{"content":""}}]}"#)?;
+    wait_reply(pet, "DeepSeek 返回了空回复，请手动重发。", cx).await?;
+    let (stream, retry) = send(pet, server, "咖啡呢", cx).await?;
+    ensure!(retry == body, "empty reply changed the next turn");
     respond(pet, stream, "换个口味。", json!([]), cx).await?;
     command(pet, cx, Command::NewConversation)?;
     wait_for(cx, "new conversation closes chat", |cx| {

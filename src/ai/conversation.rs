@@ -74,9 +74,15 @@ fn build(client: &Client, key: &str, input: &str, ctx: &Context) -> Result<Reque
         .history
         .turns()
         .iter()
-        .map(|(u, _)| json!({"input": u}).to_string())
+        .map(|(user, reply)| {
+            // Match the JSON output protocol without replaying old candidates.
+            (
+                json!({"input": user}).to_string(),
+                json!({"reply": reply, "memories": []}).to_string(),
+            )
+        })
         .collect();
-    for (user, (_, reply)) in past.iter().zip(ctx.history.turns()) {
+    for (user, reply) in &past {
         messages.push(Message {
             role: "user",
             content: Content::Text(user),
@@ -118,20 +124,17 @@ fn decode(raw: &str, input: String, revision: i64) -> Answer {
             });
         json!({"reply": first})
     });
-    let Some(reply) = data["reply"].as_str().filter(|s| valid_reply(s)) else {
-        return INVALID_REPLY.to_string().into();
+    let text = match reply_text(&data["reply"]) {
+        Ok(text) => text,
+        Err(error) => return error.to_string().into(),
     };
     let candidates = memory::candidates(&input, &data["memories"]);
     Answer {
-        text: reply.trim().replace("\r\n", "\n"),
+        text,
         remembered: Some(Remembered {
             input,
             revision,
             candidates,
         }),
     }
-}
-
-fn valid_reply(text: &str) -> bool {
-    !text.trim().is_empty() && !text.contains('\0') && text.len() <= 8192
 }

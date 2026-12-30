@@ -175,6 +175,39 @@ fn manual_send_does_not_return_busy_while_cancelled_greeting_unwinds() {
 }
 
 #[test]
+fn memory_empty_reply_never_learns_or_retries() {
+    use crate::memory::{Change, Context, History, Store};
+    let _guard = WORKER_TESTS.lock().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::test(dir.path());
+    let revision = store.apply(0, Change::Enable(true), 1).unwrap().revision;
+    let listener = loopback::listen();
+    let mode = Mode::Loopback(listener.local_addr().unwrap().port());
+    for content in [
+        "",
+        " \n\t",
+        r#"{"reply":" ","memories":[{"kind":"preference","topic":"拼图","text":"我喜欢拼图"}]}"#,
+    ] {
+        let mut history = History::default();
+        history.push("第一句".into(), "收到".into());
+        let ctx = Context {
+            store: store.clone(),
+            revision,
+            history,
+            facts: vec![],
+        };
+        let rx = send(mode, "我喜欢拼图".into(), None, Some(ctx));
+        let (stream, _) = loopback::accept_request(&listener).unwrap();
+        let body = json!({"choices":[{"finish_reason":"stop","message":{"content":content}}]});
+        loopback::respond(stream, 200, &body.to_string()).unwrap();
+        let answer = rx.recv_blocking().unwrap();
+        assert_eq!(answer.text, "DeepSeek 返回了空回复，请手动重发。");
+        assert!(answer.remembered.is_none());
+        assert_eq!(listener.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
+    }
+}
+
+#[test]
 fn memory_uses_one_bounded_turn_and_never_crosses_into_images_or_errors() {
     use crate::memory::{Change, Context, History, Store};
     let _guard = WORKER_TESTS.lock().unwrap();
@@ -184,7 +217,7 @@ fn memory_uses_one_bounded_turn_and_never_crosses_into_images_or_errors() {
     let context = || {
         let mut history = History::default();
         for i in 0..8 {
-            history.push(format!("问题 {i}"), format!("回答 {i}"));
+            history.push(format!("问题 {i}"), format!("回答 \"{i}\"\n下一行"));
         }
         Some(Context {
             store: store.clone(),
@@ -210,9 +243,10 @@ fn memory_uses_one_bounded_turn_and_never_crosses_into_images_or_errors() {
             serde_json::from_str::<Value>(pair[0]["content"].as_str().unwrap()).unwrap(),
             json!({"input":format!("问题 {}",i+2)})
         );
+        assert_eq!(pair[1]["role"], "assistant");
         assert_eq!(
-            pair[1],
-            json!({"role":"assistant","content":format!("回答 {}",i+2)})
+            serde_json::from_str::<Value>(pair[1]["content"].as_str().unwrap()).unwrap(),
+            json!({"reply":format!("回答 \"{}\"\n下一行",i+2),"memories":[]})
         );
     }
     assert_eq!(
@@ -341,7 +375,8 @@ fn only_message_content_is_displayed() {
     for body in [
         "not json",
         "{}",
-        r#"{"choices":[{"message":{"content":" "}}]}"#,
+        r#"{"choices":[{"message":{"content":null}}]}"#,
+        r#"{"choices":[{"message":{"content":"a\u0000b"}}]}"#,
     ] {
         assert_eq!(respond(200, body.into()), Err(INVALID_REPLY));
     }

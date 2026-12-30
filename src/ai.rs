@@ -41,6 +41,7 @@ const TIMEOUT: Duration = Duration::from_secs(30);
 const RESPONSE_LIMIT: usize = 64 * 1024;
 const NETWORK_ERROR: &str = "暂时连不上 DeepSeek。";
 const INVALID_REPLY: &str = "没有收到可显示的回复。";
+const EMPTY_REPLY: &str = "DeepSeek 返回了空回复，请手动重发。";
 const TIMEOUT_ERROR: &str = "等了太久，这次先到这里。";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -379,12 +380,19 @@ async fn exchange(client: Client, request: Request) -> Result<String, &'static s
         body.extend_from_slice(&chunk);
     }
     let data: Value = serde_json::from_slice(&body).map_err(|_| INVALID_REPLY)?;
-    data["choices"][0]["message"]["content"]
-        .as_str()
-        .map(str::trim)
-        .filter(|text| !text.is_empty() && text.len() <= 8192 && !text.contains('\0'))
-        .map(|text| text.replace("\r\n", "\n"))
-        .ok_or(INVALID_REPLY)
+    reply_text(&data["choices"][0]["message"]["content"])
+}
+
+// Both message.content and the memory protocol's nested reply must be usable.
+fn reply_text(value: &Value) -> Result<String, &'static str> {
+    let text = value.as_str().ok_or(INVALID_REPLY)?.trim();
+    if text.is_empty() {
+        return Err(EMPTY_REPLY);
+    }
+    if text.len() > 8192 || text.contains('\0') {
+        return Err(INVALID_REPLY);
+    }
+    Ok(text.replace("\r\n", "\n"))
 }
 
 #[cfg(test)]
