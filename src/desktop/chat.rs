@@ -158,6 +158,10 @@ fn finish(
                 Mode::Local => {}
                 Mode::InvalidConfig => reply.text = "云端配置有误。".into(),
                 Mode::DeepSeek => reply.wait(pet, source, ai::request(message), cx),
+                #[cfg(test)]
+                Mode::Loopback(port) => {
+                    reply.wait(pet, source, ai::loopback::request(port, message), cx)
+                }
             }
             reply
         });
@@ -336,6 +340,8 @@ impl Render for Reply {
 
 #[cfg(test)]
 mod tests {
+    mod recovery;
+
     use std::{
         cell::RefCell,
         rc::Rc,
@@ -549,6 +555,16 @@ mod tests {
         wait_for(cx, "replacement cancels request", |_| tx.is_closed()).await?;
         ensure!(tx.try_send("迟到".into()).is_err());
         ensure!(pane(cx).is_some_and(|p| p.kind.is_composer()));
+
+        // The response may already be queued before cancellation closes the
+        // channel. Replace the pane in this same UI turn, before yielding.
+        let (_, tx) = waiting_reply(pet, cx).await?;
+        tx.try_send("已排队的旧回复".into())?;
+        open(pet, cx)?;
+        let replacement = pane(cx).unwrap().window;
+        wait_for(cx, "discard queued reply", |_| tx.is_closed()).await?;
+        ensure!(pane(cx).is_some_and(|p| p.window == replacement && p.kind.is_composer()));
+
         let (hwnd, tx) = waiting_reply(pet, cx).await?;
         unsafe { SendMessageW(hwnd, WM_ACTIVATE, Some(WPARAM(WA_INACTIVE as usize)), None) };
         wait_for(cx, "blur cancels request", |cx| {

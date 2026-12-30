@@ -32,6 +32,8 @@ pub(crate) enum Mode {
     Local,
     InvalidConfig,
     DeepSeek,
+    #[cfg(test)]
+    Loopback(u16),
 }
 
 #[derive(Deserialize)]
@@ -72,33 +74,55 @@ impl Mode {
 // The reply view owns the only receiver. Closing it interrupts the HTTP future,
 // including while waiting for headers or reading a slow response body.
 pub(crate) fn request(message: String) -> Receiver<String> {
+    spawn_request(move || {
+        if Mode::load() != Mode::DeepSeek {
+            return Err("云端配置已变更，请重启桌宠。");
+        }
+        prepare(
+            &message,
+            crate::platform::credentials::deepseek_key(),
+            client_builder().https_only(true),
+        )
+    })
+}
+
+fn prepare(
+    message: &str,
+    key: Option<String>,
+    builder: reqwest::ClientBuilder,
+) -> Result<(Client, Request), &'static str> {
+    let key = key.ok_or("请检查 Windows 凭据 Sovpet/DeepSeek。")?;
+    let client = builder.build().map_err(|_| NETWORK_ERROR)?;
+    let request = build_request(&client, &key, message)?;
+    Ok((client, request))
+}
+
+fn spawn_request(
+    prepare: impl FnOnce() -> Result<(Client, Request), &'static str> + Send + 'static,
+) -> Receiver<String> {
     let (tx, rx) = async_channel::bounded(1);
     let _ = std::thread::Builder::new()
         .name("sovpet-chat".into())
         .spawn(move || {
-            let result = run(&tx, &message);
+            let result = run(&tx, prepare);
             let _ = tx.try_send(result.unwrap_or_else(String::from));
         });
     rx
 }
 
-fn run(tx: &Sender<String>, message: &str) -> Result<String, &'static str> {
+fn run(
+    tx: &Sender<String>,
+    prepare: impl FnOnce() -> Result<(Client, Request), &'static str>,
+) -> Result<String, &'static str> {
     // A just-dismissed turn may still be winding down on its worker thread.
     static IN_FLIGHT: Mutex<()> = Mutex::new(());
     let _guard = IN_FLIGHT
         .try_lock()
         .map_err(|_| "上一条请求还在结束，请稍后再发。")?;
-    if tx.is_closed() || Mode::load() != Mode::DeepSeek {
-        return Err("云端配置已变更，请重启桌宠。");
+    if tx.is_closed() {
+        return Err("已取消。");
     }
-    let key = crate::platform::credentials::deepseek_key()
-        .ok_or("请检查 Windows 凭据 Sovpet/DeepSeek。")?;
-    let client = client_builder()
-        .https_only(true)
-        .build()
-        .map_err(|_| NETWORK_ERROR)?;
-    let request = build_request(&client, &key, message)?;
-    drop(key);
+    let (client, request) = prepare()?;
     execute(tx, client, request, TIMEOUT)
 }
 
@@ -184,5 +208,7 @@ async fn exchange(client: Client, request: Request) -> Result<String, &'static s
         .ok_or(INVALID_REPLY)
 }
 
+#[cfg(test)]
+pub(crate) mod loopback;
 #[cfg(test)]
 mod tests;

@@ -79,4 +79,9 @@ impl Tray {
     pub fn hide_pet(&self) {
         let _ = self.commands.try_send(Command::Hide);
     }
+
+    #[cfg(test)]
+    pub(crate) fn quit_for_test(&self) {
+        self.commands.try_send(Command::Quit).unwrap();
+    }
 }

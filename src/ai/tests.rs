@@ -1,11 +1,7 @@
 // SPDX-License-Identifier: LicenseRef-MITNC-1.1
 // Rights-Reserved: TDM reserved under EU 2019/790 Art. 4(3), subject to LICENSE
 
-use std::{
-    io::{BufRead, BufReader, Write},
-    net::{TcpListener, TcpStream},
-    thread,
-};
+use std::{io::Write, net::TcpStream, thread};
 
 use super::*;
 
@@ -70,45 +66,19 @@ fn one_bounded_non_thinking_turn_with_sensitive_auth() {
     assert_eq!(TIMEOUT, Duration::from_secs(30));
 }
 
-// Exercise the actual client and body reader. Only tests may replace the fixed
-// URL, and they do so before execution, using a loopback listener and fake key.
-fn loopback(
+// Exercise the HTTP reader directly so these cases can run in parallel and
+// use a shorter timeout without changing the production worker's deadline.
+fn exchange_with(
     timeout: Duration,
     serve: impl FnOnce(TcpStream, Receiver<String>) + Send + 'static,
 ) -> Result<String, &'static str> {
-    let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
-    let client = client_builder().build().unwrap();
-    let mut request = build_request(&client, "dummy", "本机测试").unwrap();
-    *request.url_mut() = format!("http://{}/chat/completions", listener.local_addr().unwrap())
-        .parse()
-        .unwrap();
+    let listener = loopback::listen();
+    let port = listener.local_addr().unwrap().port();
+    let (client, request) = loopback::prepare_local(port, "本机测试", Some("dummy")).unwrap();
     let (tx, rx) = async_channel::bounded(1);
     let cancel = rx.clone();
     let server = thread::spawn(move || {
-        let (mut stream, _) = listener.accept().unwrap();
-        stream
-            .set_read_timeout(Some(Duration::from_secs(3)))
-            .unwrap();
-        let mut reader = BufReader::new(&mut stream);
-        let mut length = None;
-        for line in reader.by_ref().lines() {
-            let line = line.unwrap();
-            if line.is_empty() {
-                break;
-            }
-            if let Some(n) = line.to_ascii_lowercase().strip_prefix("content-length: ") {
-                length = Some(n.parse::<usize>().unwrap());
-            }
-        }
-        let mut body = vec![0; length.unwrap()];
-        reader.read_exact(&mut body).unwrap();
-        let data = serde_json::from_slice::<Value>(&body).unwrap();
-        let messages = data["messages"].as_array().unwrap();
-        assert_eq!(messages.len(), 2);
-        assert_eq!(messages[0]["role"], "system");
-        assert!(!messages[0]["content"].as_str().unwrap().trim().is_empty());
-        assert_eq!(messages[1], json!({"role": "user", "content": "本机测试"}));
-        serve(stream, cancel);
+        serve(loopback::accept(&listener, "本机测试").unwrap(), cancel);
     });
     let result = execute(&tx, client, request, timeout);
     server.join().unwrap();
@@ -116,8 +86,8 @@ fn loopback(
 }
 
 fn respond(status: u16, body: String) -> Result<String, &'static str> {
-    loopback(Duration::from_secs(3), move |mut stream, _| {
-        write!(stream, "HTTP/1.1 {status} Test\r\nConnection: close\r\nLocation: /other\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
+    exchange_with(Duration::from_secs(3), move |stream, _| {
+        loopback::respond(stream, status, &body).unwrap();
     })
 }
 
@@ -141,12 +111,87 @@ fn only_message_content_is_displayed() {
 
 #[test]
 fn refuses_redirects_and_never_displays_http_error_bodies() {
-    for status in [307, 401, 402, 429, 500] {
-        let error = respond(status, "private provider error".into()).unwrap_err();
-        assert!(!error.contains("private"));
-        assert_ne!(error, NETWORK_ERROR);
-        assert_ne!(error, TIMEOUT_ERROR);
+    for (status, expected) in [
+        (307, "DeepSeek 暂时无法回复。"),
+        (401, "请检查 DeepSeek 密钥或权限。"),
+        (403, "请检查 DeepSeek 密钥或权限。"),
+        (402, "DeepSeek 余额不足。"),
+        (429, "请求太频繁，稍后再聊吧。"),
+        (500, "DeepSeek 暂时无法回复。"),
+    ] {
+        assert_eq!(
+            respond(status, "private provider error".into()),
+            Err(expected)
+        );
     }
+}
+
+#[test]
+fn worker_recovers_only_on_a_new_send() {
+    let listener = loopback::listen();
+    let port = listener.local_addr().unwrap().port();
+    let no_request = || {
+        assert_eq!(listener.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
+    };
+    let missing = spawn_request(move || loopback::prepare_local(port, "未发送", None));
+    assert_eq!(
+        missing.recv_blocking().unwrap(),
+        "请检查 Windows 凭据 Sovpet/DeepSeek。"
+    );
+    no_request();
+
+    // Reserve the port without listening: connection refused, no external host
+    // or changes to the developer's network, and no race with another listener.
+    let offline = tokio::net::TcpSocket::new_v4().unwrap();
+    offline.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let refused = loopback::request(offline.local_addr().unwrap().port(), "无法连接".into());
+    assert_eq!(refused.recv_blocking().unwrap(), NETWORK_ERROR);
+
+    for (status, expected) in [
+        (None, NETWORK_ERROR),
+        (Some(200), NETWORK_ERROR),
+        (Some(401), "请检查 DeepSeek 密钥或权限。"),
+        (Some(429), "请求太频繁，稍后再聊吧。"),
+    ] {
+        let rx = loopback::request(port, "第一条".into());
+        let mut stream = loopback::accept(&listener, "第一条").unwrap();
+        // A second send cannot queue up behind the slow one.
+        let busy = loopback::request(port, "不应发送".into());
+        assert_eq!(
+            busy.recv_blocking().unwrap(),
+            "上一条请求还在结束，请稍后再发。"
+        );
+        match status {
+            None => drop(stream), // Connection lost before any headers.
+            Some(200) => {
+                stream
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 64\r\n\r\n{")
+                    .unwrap();
+                drop(stream); // Connection lost mid-body.
+            }
+            Some(status) => loopback::respond(stream, status, "private error").unwrap(),
+        }
+        assert_eq!(rx.recv_blocking().unwrap(), expected);
+        no_request();
+
+        let next = loopback::request(port, "重新发送".into());
+        let stream = loopback::accept(&listener, "重新发送").unwrap();
+        let body = json!({"choices":[{"message":{"content":"已恢复"}}]});
+        loopback::respond(stream, 200, &body.to_string()).unwrap();
+        assert_eq!(next.recv_blocking().unwrap(), "已恢复");
+        no_request();
+    }
+}
+
+#[test]
+fn cancellation_before_exchange_never_connects() {
+    let listener = loopback::listen();
+    let port = listener.local_addr().unwrap().port();
+    let (client, request) = loopback::prepare_local(port, "取消", Some("dummy")).unwrap();
+    let (tx, rx) = async_channel::bounded(1);
+    drop(rx);
+    assert_eq!(execute(&tx, client, request, TIMEOUT), Err("已取消。"));
+    assert_eq!(listener.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
 }
 
 #[test]
@@ -157,18 +202,14 @@ fn cancelling_or_timing_out_interrupts_a_partial_response() {
         } else {
             Duration::from_millis(300)
         };
-        let result = loopback(timeout, move |mut stream, rx| {
+        let result = exchange_with(timeout, move |mut stream, rx| {
             stream
                 .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 64\r\n\r\n{")
                 .unwrap();
             if cancel {
                 rx.close();
             }
-            let closed = stream.read(&mut [0; 1]);
-            assert!(
-                matches!(closed, Ok(0))
-                    || closed.is_err_and(|e| e.kind() == ErrorKind::ConnectionReset)
-            );
+            assert!(loopback::disconnected(stream));
         });
         assert_eq!(
             result,
