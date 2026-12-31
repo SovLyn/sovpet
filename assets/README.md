@@ -106,6 +106,10 @@
 
 同姿势选配图沿用上面的画板和透明度规则。
 
+## Windows 免安装包
+
+[发行流程](../docs/development.md#github-actions-与-windows-发行流程)复用现有素材，无需新增图片。芽芽的五张 PNG 已嵌入 `sovpet.exe`，团雪示例只包含 `assets/snowcap/skin.toml` 和 `assets/snowcap/idle.png`。压缩包不包含 `default-skin/`、`assets/local/` 或其他本机皮肤。更改示例文件名或添加必需资源时，须同步更新打包脚本的文件清单及其测试，并复核素材分发授权。
+
 ## 每次换形象的验收清单
 
 - [ ] 确认作者、来源、使用和再分发许可、署名要求。工作稿和待审核素材放 `assets/local/<皮肤名>/`，不要直接提交。

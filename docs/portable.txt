@@ -1,0 +1,21 @@
+Sovpet · Windows x64 免安装版
+
+运行环境
+  需要支持 DirectX 11 的 Windows x64 交互式桌面。无需安装 Rust 或 Windows SDK。
+  如果系统提示缺少 VCRUNTIME140.dll，请安装 Microsoft Visual C++ x64 运行库：
+  https://aka.ms/vs/17/release/vc_redist.x64.exe
+
+启动与退出
+  将 ZIP 完整解压至独立目录，双击 sovpet.exe。默认使用内置皮肤「芽芽」。
+  按住左键拖动；Shift + 左键打开聊天。右键单击角色可隐藏至托盘。
+  左键单击托盘图标恢复显示，右键打开设置或选择「退出 Sovpet」。
+  示例皮肤「团雪」：在解压目录打开 PowerShell，运行 .\sovpet.exe --skin assets/snowcap
+
+数据与隐私
+  默认离线。启用 DeepSeek 后，手动聊天、确认发送的截图和自动回归问候可能计费。
+  记忆默认关闭。设置、密钥、日志和记忆独立保存在 %LOCALAPPDATA%\Sovpet。
+  升级前先退出程序，再将新版解压到新目录。删除程序目录不会清除上述数据。
+
+完整说明：https://github.com/SovLyn/sovpet#readme
+许可证：LICENSE（MIT + No Capture，MITNC-1.1）
+第三方依赖声明：THIRD-PARTY-NOTICES.txt
