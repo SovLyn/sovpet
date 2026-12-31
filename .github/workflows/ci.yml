@@ -1,0 +1,90 @@
+name: Windows CI
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+  workflow_dispatch:
+  workflow_call:
+    inputs:
+      tag:
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    name: Check Windows x64
+    runs-on: windows-2025
+    timeout-minutes: 75
+    concurrency:
+      group: windows-ci-${{ github.event_name }}-${{ github.ref }}
+      cancel-in-progress: ${{ github.ref_type != 'tag' }}
+    env:
+      RUSTUP_TOOLCHAIN: 1.95.0-x86_64-pc-windows-msvc
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_TERM_COLOR: always
+      SOVPET_LOG_CHAT: '0'
+      RELEASE_TAG: ${{ inputs.tag }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust and locate the Windows SDK shader compiler
+        shell: pwsh
+        run: |
+          rustup toolchain install $env:RUSTUP_TOOLCHAIN --profile minimal --component rustfmt,clippy --no-self-update
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $fxc = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin\10.*\x64\fxc.exe" -File |
+            Sort-Object { [version]$_.Directory.Parent.Name } -Descending | Select-Object -First 1
+          if (!$fxc) { throw 'Windows SDK x64 fxc.exe not found' }
+          "GPUI_FXC_PATH=$($fxc.FullName)" >> $env:GITHUB_ENV
+
+      - name: Validate manifest and release tag
+        run: python scripts/package_windows.py --check "--tag=$env:RELEASE_TAG"
+
+      - name: Test packaging rules
+        run: python -B scripts/test_package_windows.py
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Cache Cargo registry downloads
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+          key: cargo-windows-x64-${{ hashFiles('Cargo.lock') }}
+
+      - name: Check locked dependencies and code
+        run: cargo check --locked
+      - name: Run non-interactive tests
+        run: cargo test --locked
+      - name: Lint all targets
+        run: cargo clippy --all-targets --locked -- -D warnings
+      - name: Inspect Cargo package contents
+        run: cargo package --list --locked
+
+      # Manual runs produce a test package only. Tag runs use the same build.
+      - name: Build and verify portable ZIP
+        if: github.event_name == 'workflow_dispatch' || inputs.tag != ''
+        id: package
+        run: python scripts/package_windows.py "--tag=$env:RELEASE_TAG"
+
+      - name: Upload ZIP and checksum
+        if: steps.package.outcome == 'success'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: sovpet-windows-x64
+          path: |
+            target/dist/${{ steps.package.outputs.archive }}
+            target/dist/${{ steps.package.outputs.archive }}.sha256
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 7
+          overwrite: true

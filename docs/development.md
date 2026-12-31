@@ -351,6 +351,50 @@ git ls-files --cached --others --exclude-standard
 
 密钥不能写入普通配置示例。确需示例时只能使用明确的占位值。
 
+## GitHub Actions 与 Windows 发行流程
+
+工作流以 Windows x64 为构建目标，使用 `windows-2025`、Rust 1.95.0 MSVC 和仓库的 `Cargo.lock`。SDK 中的 `fxc.exe` 按版本选择。仅缓存 Cargo 注册表索引和下载包，不缓存编译产物、凭据或应用数据。构建与测试不需要 DeepSeek 密钥。
+
+| 触发条件 | 执行内容 | 结果 |
+| --- | --- | --- |
+| Pull Request 或推送到 `master` | `Windows CI` 检查打包规则、格式、编译、常规测试、严格 Clippy 和 Cargo 文件清单 | 检查结果，不创建 Release |
+| Actions → Windows CI → Run workflow | 运行同一组检查并构建免安装包 | `sovpet-windows-x64` 工作流制品，包含 ZIP 和校验文件，保留 7 天，不创建 Release |
+| 推送新的 `vX.Y.Z` 标签 | `Draft Windows release` 复用 Windows CI；标签必须与 `Cargo.toml` 的版本完全一致 | 复核标签指向和 SHA-256，上传两个附件，创建未发布的 Release 草稿 |
+
+工作流文件位于 `.github/workflows/ci.yml` 和 `.github/workflows/release.yml`。首次使用前，将工作流及 `scripts/`、`docs/portable.txt` 一并合入默认分支，确认仓库允许 GitHub Actions 运行。Windows 构建任务只有 `contents: read` 权限；创建草稿的独立任务使用内置 `GITHUB_TOKEN` 的 `contents: write` 权限，不检出源码、不运行制品。无需配置个人访问令牌。建议通过仓库规则限制版本标签的创建、移动和删除。
+
+### 本地试打包
+
+需要 Windows 构建环境和 Python 3.11 以上版本，仅使用 Python 标准库。若 SDK 不在默认位置，按[构建说明](#当前工程)设置 `GPUI_FXC_PATH`。在仓库根目录执行：
+
+```powershell
+py -3 -B scripts/test_package_windows.py
+py -3 scripts/package_windows.py
+```
+
+脚本执行 `cargo build --release --locked`，使用独立的 `target/windows-package/` 目录，重映射编译路径，检查 x64 PE 标识及调试断言状态。`target/dist/` 生成 `Sovpet-vX.Y.Z-windows-x64.zip` 和同名 `.zip.sha256` 文件。只包含以下内容：
+
+- `sovpet.exe`、项目 `LICENSE`、由 `docs/portable.txt` 提供的 `README.txt`；
+- 团雪示例的 `assets/snowcap/skin.toml` 和 `assets/snowcap/idle.png`；
+- `THIRD-PARTY-NOTICES.txt`：本次 Cargo 构建涉及的注册表依赖（含构建依赖）、版本、许可证标识、来源链接及可收集的许可和署名文件。
+
+该清单不是完整的许可证合规审查。脚本会在构建日志和 Actions 摘要中列出未找到许可文本的 crate。发布前应核对其上游许可、署名及随附第三方代码的要求，必要时补齐声明并重新构建。程序未签名，校验值不能替代发布者身份验证。
+
+### 创建并审核草稿
+
+1. 在待发布提交中同步更新 `Cargo.toml` 和 `Cargo.lock`，完成 Git、Cargo 文件检查及[Windows 桌面冒烟测试](#windows-桌面冒烟测试)。托管运行器不执行需要已解锁桌面、Explorer 托盘或实际硬件的 `--ignored` 测试。
+2. 确认 `master` 上目标提交的 CI 通过。建议先手动运行 `Windows CI`，从 Actions 制品中解出发行 ZIP 和校验文件，核对内容与第三方声明。
+3. 在已审核的提交上创建并推送与版本匹配的标签。以下命令仅示范 `0.1.0` 的发行操作，推送标签会触发远程构建：
+
+   ```sh
+   git tag -a v0.1.0 -m "Sovpet v0.1.0"
+   git push origin refs/tags/v0.1.0
+   ```
+
+4. 在 GitHub Releases 中打开草稿，检查自动生成的变更说明、标签、ZIP 和 SHA-256。使用草稿中的实际附件复测：解压到空目录，启动 `sovpet.exe`，检查托盘和退出；再用 `sovpet.exe --skin assets/snowcap` 检查示例皮肤。完成许可和附件审核后，手动选择 **Publish release**。
+
+标签推送本身会公开该标签指向的源码（公开仓库），草稿只控制 Release 的发布状态。重复运行不覆盖已有草稿或正式版本。若上传中断，请先核对是否留有不完整草稿，再决定如何恢复；不要强制移动标签。仓库的 `publish = false` 仅禁止向 crates.io 发布，不影响 GitHub Releases。
+
 ## Cargo 分发是独立的一道检查
 
 `Cargo.toml` 使用显式 `include` 白名单：Rust 源文件、指定测试、内置图片、团雪示例包、公开文档和 LICENSE。

@@ -10,6 +10,24 @@
 
 ## 当前如何运行
 
+### Windows x64 免安装版
+
+在 [GitHub Releases](https://github.com/SovLyn/sovpet/releases) 中选择已发布的版本。若尚无发行包，可按下方步骤从源码运行。
+
+1. 下载 `Sovpet-vX.Y.Z-windows-x64.zip` 和对应的 `.zip.sha256`，不要选择 GitHub 自动生成的 `Source code` 源码包。
+2. 在下载目录打开 PowerShell，按实际版本替换文件名，核对校验值：
+
+   ```powershell
+   $zip = 'Sovpet-v0.1.0-windows-x64.zip'
+   (Get-FileHash $zip -Algorithm SHA256).Hash -eq ((Get-Content "$zip.sha256" -Raw) -split '\s+')[0]
+   ```
+
+3. 结果为 `True` 后，将 ZIP 完整解压到独立目录，双击 `sovpet.exe`。需要支持 DirectX 11 的 Windows x64 桌面，无需安装 Rust。若提示缺少 `VCRUNTIME140.dll`，请安装[微软 Visual C++ x64 运行库](https://aka.ms/vs/17/release/vc_redist.x64.exe)。
+
+当前发行流程不包含代码签名，SHA-256 仅用于校验文件完整性。升级前从托盘退出程序，再解压新版。设置和记忆保存在 `%LOCALAPPDATA%\Sovpet`，删除程序目录不会清理这些数据。
+
+### 从源码运行
+
 在 Windows x64 上安装 Rust MSVC 工具链、Visual Studio C++ 构建工具和 Windows SDK（含 `fxc.exe`）。
 本机验证过的工具链与构建说明见 [开发文档](docs/development.md)。
 
@@ -169,6 +187,7 @@ Windows 首发，保留未来的 macOS 路线，不实现 Linux。使用 GPUI �
 
 ## 文档
 
+- [GitHub Actions 与 Windows 发行流程](docs/development.md#github-actions-与-windows-发行流程)
 - [需求与范围](docs/requirements.md)
 - [架构与技术风险](docs/architecture.md)
 - [开发路线与验证标准](docs/roadmap.md)

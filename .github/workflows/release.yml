@@ -1,0 +1,60 @@
+name: Draft Windows release
+
+on:
+  push:
+    tags: ['v[0-9]+.[0-9]+.[0-9]+']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    if: github.event.created && !github.event.deleted
+    uses: ./.github/workflows/ci.yml
+    with:
+      tag: ${{ github.ref_name }}
+
+  draft:
+    name: Create release draft
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      # No checkout or execution of repository code in the write-enabled job.
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: sovpet-windows-x64
+          path: dist
+
+      - name: Verify tag and files, then create an unpublished release
+        shell: bash
+        working-directory: dist
+        env:
+          TAG: ${{ github.ref_name }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          archive="Sovpet-${TAG}-windows-x64.zip"
+          [[ -s "$archive" && -s "$archive.sha256" ]]
+          digest=$(sha256sum --binary "$archive")
+          [[ "${digest%% *}  $archive" == "$(<"$archive.sha256")" ]] || { echo 'Checksum mismatch'; exit 1; }
+
+          commit=$(gh api "repos/$GITHUB_REPOSITORY/commits/tags/$TAG" --jq .sha)
+          [[ "$commit" == "$GITHUB_SHA" ]] || { echo 'Tag moved since checkout'; exit 1; }
+          releases=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" --jq '.[].tag_name')
+          if grep -Fxq -- "$TAG" <<< "$releases"; then
+            echo 'A release or draft already exists for this tag; review it instead of overwriting.'
+            exit 1
+          fi
+
+          gh release create "$TAG" "$archive" "$archive.sha256" \
+            --repo "$GITHUB_REPOSITORY" --verify-tag --draft --generate-notes \
+            --title "Sovpet $TAG" \
+            --notes "Windows x64 免安装版：下载 \`$archive\`，核对同名 .sha256 文件后解压，运行 \`sovpet.exe\`。使用说明见包内 README.txt。"
