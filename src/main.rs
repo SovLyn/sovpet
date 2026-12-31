@@ -4,6 +4,9 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 #[cfg(windows)]
+#[macro_use]
+mod diagnostics;
+#[cfg(windows)]
 mod ai;
 #[cfg(windows)]
 mod desktop;
@@ -39,20 +42,50 @@ fn start_skin(mut args: impl Iterator<Item = std::ffi::OsString>) -> anyhow::Res
 
 #[cfg(windows)]
 fn main() -> std::process::ExitCode {
+    let _logs = diagnostics::start();
+    diag!(
+        Info,
+        "app.start",
+        version = env!("CARGO_PKG_VERSION"),
+        debug = cfg!(debug_assertions)
+    );
     let skin = match start_skin(std::env::args_os().skip(1)) {
         Ok(skin) => skin,
         Err(error) => {
+            diag!(
+                Error,
+                "skin.load_failed",
+                code = diagnostics::error_code(&error)
+            );
             platform::report_error(&format!("Sovpet 皮肤加载失败：{error:#}"));
             return std::process::ExitCode::FAILURE;
         }
     };
+    diag!(
+        Debug,
+        "skin.ready",
+        happy = skin.happy.is_some(),
+        drag = skin.drag.is_some(),
+        blink = skin.blink.is_some(),
+        breathe = skin.breathe
+    );
     let mode = ai::Mode::load();
+    if mode == ai::Mode::InvalidConfig {
+        diag!(Warn, "config.invalid");
+    }
+    diag!(Info, "config.loaded", cloud = mode == ai::Mode::DeepSeek);
     gpui::Application::new().run(move |cx| {
         if let Err(error) = desktop::open(cx, skin, mode) {
+            diag!(
+                Error,
+                "app.open_failed",
+                code = diagnostics::error_code(&error)
+            );
             platform::report_error(&format!("Sovpet 启动失败：{error:#}"));
             cx.quit();
         }
     });
+    diag!(Info, "app.stop");
     std::process::ExitCode::SUCCESS
 }
 

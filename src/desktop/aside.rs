@@ -54,6 +54,7 @@ impl Asides {
             .last
             .is_some_and(|last| now.saturating_sub(last) < COOLDOWN)
         {
+            diag!(Debug, "aside.skip", reason = "cooldown");
             return false;
         }
         self.last = Some(now);
@@ -100,7 +101,9 @@ impl Pet {
         if !self.asides_enabled() || self.pane.is_some_and(|p| p.kind != Kind::Aside) {
             // A manual conversation cancels the whole interval. Its window-close
             // notification starts a fresh one, even after Esc.
-            self.asides.timer = None;
+            if self.asides.timer.take().is_some() {
+                diag!(Debug, "aside.paused");
+            }
             self.dismiss_aside(cx);
         } else if self.asides.timer.is_none() {
             let windowed = self.asides.windowed;
@@ -117,11 +120,19 @@ impl Pet {
         cx: &mut Context<Self>,
     ) {
         if elapsed < Duration::from_secs(600) || !self.ready_for_aside() {
+            diag!(
+                Debug,
+                "return.skip",
+                short = elapsed < Duration::from_secs(600),
+                ready = self.ready_for_aside()
+            );
             return;
         }
+        diag!(Debug, "return.scheduled", delay_ms = SETTLE.as_millis());
         self.asides.greeting = Some(cx.spawn(async move |_, cx| {
             Timer::after(SETTLE).await;
             let Some(away) = absence::select(elapsed, || fastrand::u8(..3) == 0) else {
+                diag!(Debug, "return.skip", reason = "sample");
                 return;
             };
             greet(handle, away, cx).await;
@@ -134,14 +145,24 @@ async fn greet(pet: WindowHandle<Pet>, away: Away, cx: &mut AsyncApp) {
         state.ready_for_aside() && session::is_unlocked() && (state.asides.windowed)()
     };
     let Ok(Some(mode)) = pet.update(cx, |state, _, _| {
-        (state.mode != Mode::InvalidConfig
-            && ready(state)
-            && state.asides.reserve(session::uptime()))
-        .then_some(state.mode)
+        if state.mode == Mode::InvalidConfig || !ready(state) {
+            diag!(
+                Debug,
+                "return.skip",
+                reason = "unavailable",
+                config_invalid = state.mode == Mode::InvalidConfig
+            );
+            return None;
+        }
+        state
+            .asides
+            .reserve(session::uptime())
+            .then_some(state.mode)
     }) else {
         return;
     };
     let text = if mode == Mode::Local {
+        diag!(Debug, "return.local");
         let lines = match away {
             Away::UnderHour => SHORT_RETURN,
             Away::HourOrMore => LONG_RETURN,
@@ -153,6 +174,7 @@ async fn greet(pet: WindowHandle<Pet>, away: Away, cx: &mut AsyncApp) {
         let Some(text) = futures_lite::future::or(
             async {
                 Timer::after(ai::GREETING_TIMEOUT).await;
+                diag!(Warn, "return.timeout");
                 None
             },
             async { response.recv().await.ok() },
@@ -162,6 +184,7 @@ async fn greet(pet: WindowHandle<Pet>, away: Away, cx: &mut AsyncApp) {
             return;
         };
         if !pet.read_with(cx, |state, _| ready(state)).unwrap_or(false) {
+            diag!(Debug, "return.skip", reason = "stale");
             return;
         }
         text.into()
@@ -172,13 +195,18 @@ async fn greet(pet: WindowHandle<Pet>, away: Away, cx: &mut AsyncApp) {
 async fn display(pet: WindowHandle<Pet>, text: SharedString, cx: &mut AsyncApp) -> bool {
     match chat::show_aside(pet, text, cx) {
         Ok(source) => {
+            diag!(Debug, "aside.shown");
             Timer::after(DISPLAY).await;
             // Only close this exact window, never a replacement composer.
             let _ = source.update(cx, |_, window, _| window.remove_window());
             true
         }
         Err(error) => {
-            eprintln!("Sovpet 搭话气泡显示失败：{error:#}");
+            diag!(
+                Warn,
+                "aside.display_failed",
+                code = crate::diagnostics::error_code(&error)
+            );
             false
         }
     }
@@ -193,9 +221,15 @@ pub(super) async fn run(
 ) {
     let mut previous = None;
     loop {
-        Timer::after(interval()).await;
+        let wait = interval();
+        diag!(Debug, "aside.scheduled", delay_s = wait.as_secs());
+        Timer::after(wait).await;
         let Ok(ready) = pet.update(cx, |state, _, _| {
-            state.ready_for_aside() && windowed() && state.asides.reserve(now())
+            if !state.ready_for_aside() || !windowed() {
+                diag!(Debug, "aside.skip", reason = "unavailable");
+                return false;
+            }
+            state.asides.reserve(now())
         }) else {
             return;
         };

@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: LicenseRef-MITNC-1.1
 // Rights-Reserved: TDM reserved under EU 2019/790 Art. 4(3), subject to LICENSE
 
+mod diagnostics;
+
 use std::{io::Write, net::TcpStream, thread, time::Instant};
 
 use base64::Engine;
@@ -356,7 +358,7 @@ fn exchange_with(
     let server = thread::spawn(move || {
         serve(loopback::accept(&listener, "本机测试").unwrap(), cancel);
     });
-    let result = execute(&tx, client, request, timeout);
+    let result = execute(&tx, client, request, timeout, &mut Trace::start("test"));
     server.join().unwrap();
     result
 }
@@ -521,7 +523,7 @@ fn cancelling_while_preparing_png_never_connects() {
     let port = listener.local_addr().unwrap().port();
     let png = synthetic_png(17);
     let (tx, rx) = async_channel::bounded::<String>(1);
-    let result = run(&tx, move || {
+    let result = run(&tx, &mut Trace::start("test"), move || {
         let prepared = loopback::prepare_local(port, "", Some(&png), Some("dummy")).unwrap();
         drop(rx);
         Ok(prepared)
@@ -537,7 +539,10 @@ fn cancellation_before_exchange_never_connects() {
     let (client, request) = loopback::prepare_local(port, "取消", None, Some("dummy")).unwrap();
     let (tx, rx) = async_channel::bounded::<String>(1);
     drop(rx);
-    assert_eq!(execute(&tx, client, request, TIMEOUT), Err("已取消。"));
+    assert_eq!(
+        execute(&tx, client, request, TIMEOUT, &mut Trace::start("test")),
+        Err("已取消。")
+    );
     assert_eq!(listener.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
 }
 

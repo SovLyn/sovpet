@@ -26,6 +26,31 @@ cargo clippy --all-targets --locked -- -D warnings
 `cargo run` 会启动常驻窗口，需要交互式桌面；`cargo run --release --locked` 不附带调试控制台。
 非 Windows 构建仅报告平台不支持，不验证桌宠逻辑。
 
+## 本机日志与排障
+
+沿用窗口子系统的 `cfg(debug_assertions)` 划分：标准 `cargo run --locked` 是 Debug，`cargo run --release --locked` 是 Release。两个目录都在 `%LOCALAPPDATA%\Sovpet\logs` 下。每次启动新建文件，文件名为 `sovpet-<UTC 日期>-<进程号>-<分片号>.log`。每行先写 UTC 毫秒时间、级别和 `pid`，Debug 另有线程号和代码位置。日志是 UTF-8 纯文本。
+
+用 PowerShell 按时间找到最近日志，按级别或请求编号筛选（查 Debug 时将 `release` 换成 `debug`）：
+
+```powershell
+$dir = Join-Path $env:LOCALAPPDATA 'Sovpet\logs\release'
+$file = Get-ChildItem $dir -Filter 'sovpet-*.log' | Sort-Object LastWriteTime -Descending | Select-Object -First 1
+Get-Content $file.FullName -Encoding UTF8 -Tail 100 | Select-String ' (WARN|ERROR) '
+Get-Content $file.FullName -Encoding UTF8 | Select-String ' id=3( |$)'
+```
+
+- `request.start` 标记一次尝试，不代表已发出。`source=text/image/return` 分别是手动文字、图文、回归问候。`id` 只在当次进程内唯一；跨文件时同时核对日期、进程号和 `app.start`。`request.end` 中 `status=0` 表示没有收到 HTTP 响应头，`elapsed_ms` 是从触发到工作线程结束处理的耗时。`result=ok` 不代表气泡已显示或记忆已写入。
+- Debug 可继续检查 `request.context`、`http.send`、`http.headers`、`http.received`、`reply.accepted` 和 `memory.end`。`status=200 result=empty` 表示收到了成功状态但没有可用正文；`result=stale` 表示记忆状态已变更。`result=cancelled` 不保证未计费。`code=0` 表示没有可用的底层错误码。
+- **Debug 默认把手动纯文字问答写入 `chat.body`，含离线模式。** 禁用正文但保留详细流程：`cmd /d /c "set SOVPET_LOG_CHAT=0&& cargo run --locked"`。Release 没有正文入口。不要分发 Debug 文件或粘贴原始日志，见[隐私边界](privacy.md#本机日志)。
+- 文件按 UTC 换日后的下一条记录或 1 MiB 轮换。每次新建时同时检查两个目录，按修改时间清理过期文件，再从最旧的开始腾出容量。Debug 3 天 / 16 MiB，Release 14 天 / 8 MiB；各最多 64 个文件。只处理符合命名格式的普通文件，不递归。正在写入的文件受 Windows 共享模式保护。清理为尽力而为，日志写入失败不转存到工作目录。`dropped=N` 为队列满时丢弃的条数，强制结束进程可能丢失末尾事件。
+
+```sh
+cargo test --locked --bin sovpet diagnostics
+cargo test --release --locked --bin sovpet diagnostics
+```
+
+两种构建均用临时目录和回环请求检查分级、正文开关、疑似密钥遮挡、图文隔离、取消与 429 错误；文件测试覆盖过期、容量、数量、跨日与大小轮换、并发写入保护、无关文件及无效目录。下方两种构建的窗口冒烟另检查真实进程的启动、拖动、托盘和退出日志。无需真实凭据。
+
 ## Windows 桌面冒烟测试
 
 在已解锁、Explorer 托盘可用的桌面执行。测试会短暂打开真实置顶窗口，普通 `cargo test` 默认跳过。
@@ -167,7 +192,7 @@ cargo test --locked --bin sovpet memory_in_real_windows -- --ignored --nocapture
 
 **真实 DeepSeek 联调（单独授权，不属于自动测试）。** 此前在第二轮观察到 HTTP 200 但 `message.content` 为空。将历史助手消息由纯文本改为与输出协议一致的 JSON 后，在隔离 `LOCALAPPDATA` 的 Release 实窗中通过托盘开启记忆。用合成测试词连续三轮，每轮收起气泡再重开，核对原词和逆序结果；当时库中无长期记录。选择「新对话」后不再带旧问答。另用合成称呼验证提取一条事实、退出重启后在无历史时召回。这次修复后的验收共发出 6 次手动请求，不能保证模型每次都返回非空正文或提取指定事实。
 
-**临时诊断（默认关闭）**：设置 `SOVPET_MEMORY_TRACE=1` 后，带记忆的请求结束时向标准错误输出一行，不写日志文件。可在 PowerShell 执行以下命令，只为本次回环测试开启诊断，不调用真实接口，不更改后续会话的环境变量：
+**兼容的终端摘要（默认关闭）**：设置 `SOVPET_MEMORY_TRACE=1` 后，带记忆的请求结束时向标准错误额外输出一行，不改变[文件日志](#本机日志与排障)的级别或内容。可在 PowerShell 执行以下命令，只为本次回环测试开启诊断，不调用真实接口，不更改后续会话的环境变量：
 
 ```powershell
 cmd /d /c "set SOVPET_MEMORY_TRACE=1&& cargo test --locked --bin sovpet memory_empty_reply -- --nocapture"

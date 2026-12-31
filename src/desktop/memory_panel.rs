@@ -53,6 +53,7 @@ pub(super) fn open(pet: WindowHandle<Pet>, cx: &mut AsyncApp) -> Result<()> {
         })
     })??;
     pet.update(cx, |p, _, cx| {
+        diag!(Debug, "memory.panel_open");
         p.memory_panel = Some(panel);
         p.sync_asides(pet, cx);
     })

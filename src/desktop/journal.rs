@@ -50,15 +50,28 @@ impl Journal {
 
     pub(super) fn complete(&mut self, turn: Remembered, reply: String, cx: &mut Context<Self>) {
         if !self.enabled() || self.busy || self.book.revision != turn.revision {
+            diag!(
+                Debug,
+                "memory.turn_skipped",
+                busy = self.busy,
+                enabled = self.enabled()
+            );
             return;
         }
         self.history.push(turn.input, reply);
+        diag!(
+            Debug,
+            "memory.history",
+            turns = self.history.turns().len(),
+            candidates = turn.candidates.len()
+        );
         if !turn.candidates.is_empty() {
             self.apply(Change::Learn(turn.candidates), cx);
         }
     }
 
     pub(super) fn reset(&mut self, cx: &mut Context<Self>) {
+        diag!(Debug, "memory.new_conversation");
         self.history = History::default();
         if !self.failed {
             self.status = "已开始新对话，长期记忆未变。".into();
@@ -67,9 +80,29 @@ impl Journal {
     }
 
     pub(super) fn apply(&mut self, change: Change, cx: &mut Context<Self>) {
+        let operation = match &change {
+            Change::Read => "read",
+            Change::Enable(true) => "enable",
+            Change::Enable(false) => "disable",
+            Change::Learn(_) => "learn",
+            Change::Edit(..) => "edit",
+            Change::Resolve(..) => "resolve",
+            Change::Delete(_) => "delete",
+            Change::Clear => "clear",
+            Change::Export => "export",
+        };
         if self.busy || (self.failed && !matches!(change, Change::Read)) {
+            diag!(
+                Debug,
+                "memory.skipped",
+                op = operation,
+                busy = self.busy,
+                failed = self.failed
+            );
             return;
         }
+        let started = std::time::Instant::now();
+        diag!(Debug, "memory.start", op = operation);
         let at = memory::now();
         let reading = matches!(change, Change::Read);
         let exporting = matches!(change, Change::Export);
@@ -97,6 +130,28 @@ impl Journal {
                 .background_executor()
                 .spawn(async move { store.apply(revision, change, at) })
                 .await;
+            match &result {
+                Ok(book) => diag!(
+                    Debug,
+                    "memory.end",
+                    op = operation,
+                    enabled = book.enabled,
+                    facts = book.facts.len(),
+                    pending = book
+                        .facts
+                        .iter()
+                        .filter(|fact| fact.pending.is_some())
+                        .count(),
+                    elapsed_ms = started.elapsed().as_millis()
+                ),
+                Err(error) => diag!(
+                    Warn,
+                    "memory.failed",
+                    op = operation,
+                    code = crate::diagnostics::error_code(error),
+                    elapsed_ms = started.elapsed().as_millis()
+                ),
+            }
             let _ = this.update(cx, |state, cx| {
                 state.busy = false;
                 match result {

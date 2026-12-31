@@ -243,6 +243,11 @@ impl Composer {
             && !self.submitted
             && !matches!(self.attachment, Attachment::Pending)
         {
+            diag!(
+                Debug,
+                "capture.start",
+                retake = self.attachment.has_preview()
+            );
             self.attachment.clear(Some(window), cx);
             self.attachment = Attachment::Pending;
             self.dragging = false;
@@ -256,12 +261,18 @@ impl Composer {
         result: Result<Option<Prepared>, ()>,
         cx: &mut Context<Self>,
     ) {
+        match &result {
+            Ok(Some(_)) => diag!(Debug, "capture.preview"),
+            Ok(None) => diag!(Debug, "capture.cancelled"),
+            Err(_) => diag!(Warn, "capture.failed"),
+        }
         self.attachment.complete(result);
         cx.notify();
     }
 
     pub(super) fn discard_on_blur(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !window.is_window_active() && self.attachment.has_preview() {
+            diag!(Debug, "capture.remove", reason = "blur");
             self.attachment.clear(Some(window), cx);
             cx.notify();
         }
@@ -906,6 +917,7 @@ impl Render for Composer {
             })
             .when(preview, |row| {
                 row.child(button("移除").on_click(cx.listener(|this, _, window, cx| {
+                    diag!(Debug, "capture.remove", reason = "manual");
                     this.attachment.clear(Some(window), cx);
                     this.focus(window, cx);
                     cx.notify();

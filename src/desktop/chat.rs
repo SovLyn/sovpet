@@ -36,12 +36,14 @@ pub(super) fn open(pet: WindowHandle<Pet>, cx: &mut AsyncApp) -> Result<()> {
         )
     })?;
     if !available {
+        diag!(Debug, "chat.unavailable");
         return Ok(());
     }
     if let Some(current) = current
         && current.kind.is_composer()
         && current.focus_composer(cx).is_ok()
     {
+        diag!(Debug, "chat.refocus");
         return Ok(());
     }
     pet.update(cx, |pet, _, cx| {
@@ -49,6 +51,7 @@ pub(super) fn open(pet: WindowHandle<Pet>, cx: &mut AsyncApp) -> Result<()> {
         pet.dismiss_aside(cx);
         pet.dismiss_chat(cx);
     })?;
+    diag!(Debug, "chat.open", memory = with_memory);
     let kind = Kind::Composer { rows: 1 };
     let window = cx.update(|cx| {
         cx.open_window(options(kind, cx), move |window, cx| {
@@ -76,7 +79,11 @@ pub(super) fn open(pet: WindowHandle<Pet>, cx: &mut AsyncApp) -> Result<()> {
                 // Native resize messages must run outside the composer update.
                 cx.spawn(async move |cx| {
                     if let Err(error) = resize_composer(pet, composer, cx) {
-                        eprintln!("Sovpet 调整输入栏尺寸失败：{error:#}");
+                        diag!(
+                            Warn,
+                            "chat.resize_failed",
+                            code = crate::diagnostics::error_code(&error)
+                        );
                     }
                 })
                 .detach();
@@ -90,11 +97,18 @@ pub(super) fn open(pet: WindowHandle<Pet>, cx: &mut AsyncApp) -> Result<()> {
                         return;
                     }
                     ComposerEvent::Sent(turn) => Some(turn.clone()),
-                    ComposerEvent::Cancelled => None,
+                    ComposerEvent::Cancelled => {
+                        diag!(Debug, "chat.cancel");
+                        None
+                    }
                 };
                 cx.spawn(async move |cx| {
                     if let Err(error) = finish(pet, composer_window, message, with_memory, cx) {
-                        eprintln!("Sovpet 切换文字回复失败：{error:#}");
+                        diag!(
+                            Warn,
+                            "chat.reply_failed",
+                            code = crate::diagnostics::error_code(&error)
+                        );
                     }
                 })
                 .detach();
@@ -143,6 +157,12 @@ fn resize(
         Some(*pane)
     })?;
     if let Some(pane) = pane {
+        diag!(
+            Debug,
+            "chat.resize",
+            width = kind.size().0,
+            height = kind.size().1
+        );
         pane.follow(pet.into(), cx)?;
     }
     Ok(())
@@ -177,6 +197,7 @@ fn finish(
                 || (mode == Mode::DeepSeek && !crate::platform::chat::is_foreground(window)));
         if !window.is_window_active() || stale_image {
             // The user switched away before the queued send arrived.
+            diag!(Debug, "chat.send_skipped", stale_image = stale_image);
             window.remove_window();
             return false;
         }
@@ -185,13 +206,26 @@ fn finish(
         window.replace_root(cx, |window, cx| {
             let mut reply = Reply::new(window, cx);
             match mode {
-                Mode::Local => {}
-                Mode::InvalidConfig => reply.text = "云端配置有误。".into(),
+                Mode::Local =>
+                {
+                    #[cfg(debug_assertions)]
+                    if message.png.is_none() {
+                        let id = crate::diagnostics::next_id();
+                        diag!(Debug, "chat.local", id = id);
+                        crate::diagnostics::dialogue(id, "user", &message.text);
+                        crate::diagnostics::dialogue(id, "assistant", &reply.text);
+                    }
+                }
+                Mode::InvalidConfig => {
+                    diag!(Warn, "chat.send_skipped", reason = "config");
+                    reply.text = "云端配置有误。".into();
+                }
                 // A startup read or an in-flight toggle may have completed after
                 // the composer showed the user which data would be attached.
                 _ if message.png.is_none()
                     && (journal.read(cx).busy || journal.read(cx).enabled() != with_memory) =>
                 {
+                    diag!(Warn, "chat.send_skipped", reason = "memory_changed");
                     reply.text = "记忆状态有变化，请重新打开聊天后再发。".into();
                 }
                 _ => {
@@ -293,6 +327,7 @@ impl Reply {
         focus.focus(window);
         cx.observe_window_activation(window, |_, window, _| {
             if !window.is_window_active() {
+                diag!(Debug, "reply.dismiss", reason = "blur");
                 window.remove_window();
             }
         })
@@ -316,11 +351,10 @@ impl Reply {
         // Dropping the view cancels this task and closes the sole receiver.
         // A result already queued on the UI loop can only update its own view.
         self.pending = Some(cx.spawn(async move |this, cx| {
-            let answer = response
-                .recv()
-                .await
-                .map(Into::into)
-                .unwrap_or_else(|_| String::from("暂时无法发送。").into());
+            let answer = response.recv().await.map(Into::into).unwrap_or_else(|_| {
+                diag!(Warn, "reply.channel_closed");
+                String::from("暂时无法发送。").into()
+            });
             let Ok(true) = pet.read_with(cx, |pet, _| {
                 pet.motion.visible
                     && pet.motion.unlocked
@@ -343,6 +377,12 @@ impl Reply {
             }) else {
                 return;
             };
+            diag!(
+                Debug,
+                "reply.accepted",
+                id = answer.request_id,
+                memory = answer.remembered.is_some()
+            );
             // A cancelled, replaced or stale pane must not append a turn or
             // resurrect a fact. Only a successfully displayed answer gets here.
             if let Some(turn) = answer.remembered {
@@ -353,8 +393,13 @@ impl Reply {
                     }
                 });
             }
-            if resize(pet, source, kind, cx).is_err() {
-                eprintln!("Sovpet 调整回复尺寸失败。");
+            if let Err(error) = resize(pet, source, kind, cx) {
+                diag!(
+                    Warn,
+                    "reply.resize_failed",
+                    id = answer.request_id,
+                    code = crate::diagnostics::error_code(&error)
+                );
             }
         }));
     }
@@ -415,6 +460,7 @@ impl Render for Reply {
             .track_focus(&self.focus)
             .on_key_down(|event, window, cx| {
                 if event.keystroke.key == "escape" && !event.keystroke.modifiers.modified() {
+                    diag!(Debug, "reply.dismiss", reason = "escape");
                     window.remove_window();
                     cx.stop_propagation();
                 }

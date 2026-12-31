@@ -75,12 +75,21 @@ pub(super) async fn run(pet: WindowHandle<Pet>, source: WindowHandle<Composer>, 
         (Err(error), _) => Err(error),
         _ => Ok(None),
     };
-    if platform::sync_display(pet.into(), cx, visible).is_err() {
-        eprintln!("Sovpet 截图后恢复角色失败。");
+    if let Err(error) = platform::sync_display(pet.into(), cx, visible) {
+        diag!(
+            Warn,
+            "capture.restore_failed",
+            code = crate::diagnostics::error_code(&error)
+        );
     }
     let Some(pane) = pane else { return };
     let focus = picker.as_ref().is_some_and(Picker::is_active);
-    if pane.reveal(pet.into(), cx, focus).is_err() {
+    if let Err(error) = pane.reveal(pet.into(), cx, focus) {
+        diag!(
+            Warn,
+            "capture.reveal_failed",
+            code = crate::diagnostics::error_code(&error)
+        );
         let _ = source.update(cx, |_, window, _| window.remove_window());
         return;
     }
@@ -95,12 +104,20 @@ async fn preview(
 ) {
     let prepared = match result {
         Ok(Some(pixels)) => {
+            diag!(Debug, "capture.encode");
             cx.background_executor()
                 .spawn(async move { Prepared::encode(pixels).map(Some).ok_or(()) })
                 .await
         }
         Ok(None) => Ok(None),
-        Err(_) => Err(()),
+        Err(error) => {
+            diag!(
+                Warn,
+                "capture.selection_failed",
+                code = crate::diagnostics::error_code(&error)
+            );
+            Err(())
+        }
     };
     let _ = source.update(cx, |input, window, cx| {
         let result = if prepared.is_err()
@@ -130,6 +147,7 @@ async fn select(
     Ok(futures_lite::future::or(
         async {
             Timer::after(Duration::from_secs(60)).await;
+            diag!(Debug, "capture.timeout");
             None
         },
         async { result.recv().await.ok().flatten() },

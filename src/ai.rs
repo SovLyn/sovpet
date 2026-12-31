@@ -4,7 +4,9 @@
 //! Manual chat and opt-in greetings. Only an enabled, text-only turn may use memory.
 
 mod conversation;
+mod trace;
 pub(crate) use conversation::{Answer, Remembered, send};
+use trace::Trace;
 
 use std::{
     fs::File,
@@ -24,6 +26,11 @@ use std::sync::Arc;
 
 pub(crate) const INPUT_LIMIT: usize = 2_000;
 const ENDPOINT: &str = "https://api.deepseek.com/chat/completions";
+const MODEL: &str = "deepseek-flash";
+const STALE: &str = "记忆状态已变更，请重新打开记忆页。";
+const CANCELLED: &str = "已取消。";
+const BUSY: &str = "上一条请求还在结束，请稍后再发。";
+const CONFIG_CHANGED: &str = "云端配置已变更，请重启桌宠。";
 const DEFAULT_SYSTEM_PROMPT: &str = "你是住在桌面上的老朋友，说话自然，偶尔吐槽两句，嘴上调侃，心里关心。\
     吐槽处境，不挖苦人。对方难过时收起玩笑，先听，不急着给建议。提问时直接回答。\
     默认只回一两句纯文本，不必每次都抖机灵。\
@@ -100,7 +107,7 @@ fn prepare(
         ),
         #[cfg(test)]
         Mode::Loopback(_) => (String::from("dummy"), client_builder()),
-        _ => return Err("云端配置已变更，请重启桌宠。"),
+        _ => return Err(CONFIG_CHANGED),
     };
     let client = builder.build().map_err(|_| NETWORK_ERROR)?;
     let request = build(&client, &key)?;
@@ -131,81 +138,119 @@ pub(crate) enum Away {
 
 // This API cannot accept free text, timestamps, screenshots or conversation state.
 pub(crate) fn greeting(mode: Mode, away: Away, hour: u16) -> Receiver<String> {
-    let started = Instant::now();
-    spawn_worker(move |tx| {
-        if tx.is_closed() {
-            return None;
-        }
-        let duration = match away {
-            Away::UnderHour => "十分钟以上、不足一小时",
-            Away::HourOrMore => "一小时以上",
-        };
-        let period = match hour {
-            0..=5 => "凌晨",
-            6..=11 => "上午",
-            12..=17 => "下午",
-            18..=23 => "晚上",
-            _ => return None,
-        };
-        let hint = format!("离开{duration}，现在是{period}。");
-        let (client, request) = prepare(mode, |client, key| {
-            completion(client, key, GREETING_PROMPT, Content::Text(&hint), 64, 512)
-        })
-        .ok()?;
-        // Never queue a greeting behind a manual turn. Failures close the channel
-        // without ever turning a diagnostic into a proactive message.
-        let _guard = IN_FLIGHT.try_lock().ok()?;
-        let remaining = GREETING_TIMEOUT.checked_sub(started.elapsed())?;
-        if tx.is_closed() || remaining.is_zero() {
-            return None;
-        }
-        execute(tx, client, request, remaining)
-            .ok()
-            .filter(|text| text.chars().count() <= 17 && !text.contains(char::is_control))
-    })
+    spawn_worker(
+        "return",
+        move |tx, trace| {
+            if tx.is_closed() {
+                return Err(CANCELLED);
+            }
+            let duration = match away {
+                Away::UnderHour => "十分钟以上、不足一小时",
+                Away::HourOrMore => "一小时以上",
+            };
+            let period = match hour {
+                0..=5 => "凌晨",
+                6..=11 => "上午",
+                12..=17 => "下午",
+                18..=23 => "晚上",
+                _ => return Err("无效时段。"),
+            };
+            let hint = format!("离开{duration}，现在是{period}。");
+            let (client, request) = prepare(mode, |client, key| {
+                completion(client, key, GREETING_PROMPT, Content::Text(&hint), 64, 512)
+            })?;
+            // Never queue a greeting behind a manual turn. Failures close the channel
+            // without ever turning a diagnostic into a proactive message.
+            let _guard = IN_FLIGHT.try_lock().map_err(|_| BUSY)?;
+            let remaining = GREETING_TIMEOUT.saturating_sub(trace.started.elapsed());
+            if remaining.is_zero() {
+                return Err(TIMEOUT_ERROR);
+            }
+            if tx.is_closed() {
+                return Err(CANCELLED);
+            }
+            let text = execute(tx, client, request, remaining, trace)?;
+            if text.chars().count() > 17 || text.contains(char::is_control) {
+                return Err(INVALID_REPLY);
+            }
+            Ok(text)
+        },
+        |_, _| None,
+    )
 }
 
 #[cfg(test)]
 fn spawn_request(
     prepare: impl FnOnce() -> Result<(Client, Request), &'static str> + Send + 'static,
 ) -> Receiver<String> {
-    spawn_worker(move |tx| Some(run(tx, prepare).unwrap_or_else(String::from)))
+    spawn_worker(
+        "test",
+        move |tx, trace| run(tx, trace, prepare),
+        |_, error| Some(error.into()),
+    )
 }
 
 fn spawn_worker<T: Send + 'static>(
-    work: impl FnOnce(&Sender<T>) -> Option<T> + Send + 'static,
+    source: &'static str,
+    work: impl FnOnce(&Sender<T>, &mut Trace) -> Result<T, &'static str> + Send + 'static,
+    on_error: fn(u64, &'static str) -> Option<T>,
 ) -> Receiver<T> {
     let (tx, rx) = async_channel::bounded(1);
-    let _ = std::thread::Builder::new()
+    let mut trace = Trace::start(source);
+    let id = trace.id;
+    if std::thread::Builder::new()
         .name("sovpet-chat".into())
         .spawn(move || {
-            if let Some(text) = work(&tx) {
-                let _ = tx.try_send(text);
+            diag!(
+                Debug,
+                "request.worker",
+                id = id,
+                elapsed_ms = trace.started.elapsed().as_millis()
+            );
+            let result = work(&tx, &mut trace);
+            trace.finish(&result);
+            let value = match result {
+                Ok(value) => Some(value),
+                Err(error) => on_error(id, error),
+            };
+            if let Some(value) = value
+                && tx.try_send(value).is_err()
+            {
+                diag!(Debug, "request.receiver_closed", id = id);
             }
-        });
+        })
+        .is_err()
+    {
+        diag!(Error, "request.end", id = id, result = "worker_unavailable");
+    }
     rx
 }
 
 fn run<T>(
     tx: &Sender<T>,
+    trace: &mut Trace,
     prepare: impl FnOnce() -> Result<(Client, Request), &'static str>,
 ) -> Result<String, &'static str> {
     // Reject concurrent manual sends as before. Only a cancelled greeting can
     // still own the transport; let it unwind on the worker, never on the UI.
     static MANUAL: Mutex<()> = Mutex::new(());
-    let _manual = MANUAL
-        .try_lock()
-        .map_err(|_| "上一条请求还在结束，请稍后再发。")?;
+    let _manual = MANUAL.try_lock().map_err(|_| BUSY)?;
     let _guard = IN_FLIGHT.lock().map_err(|_| NETWORK_ERROR)?;
     if tx.is_closed() {
-        return Err("已取消。");
+        return Err(CANCELLED);
     }
+    diag!(
+        Debug,
+        "request.prepare",
+        id = trace.id,
+        elapsed_ms = trace.started.elapsed().as_millis()
+    );
     let (client, request) = prepare()?;
     // The view may have closed during PNG encoding, before the HTTP future exists.
     if tx.is_closed() {
-        return Err("已取消。");
+        return Err(CANCELLED);
     }
-    execute(tx, client, request, TIMEOUT)
+    execute(tx, client, request, TIMEOUT, trace)
 }
 
 fn client_builder() -> reqwest::ClientBuilder {
@@ -318,7 +363,7 @@ fn encode(
     response_format: Option<Value>,
 ) -> Result<Request, &'static str> {
     let body = Completion {
-        model: "deepseek-flash",
+        model: MODEL,
         messages,
         response_format,
         thinking: json!({"type": "disabled"}),
@@ -342,6 +387,7 @@ fn execute<T>(
     client: Client,
     request: Request,
     timeout: Duration,
+    trace: &mut Trace,
 ) -> Result<String, &'static str> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -350,10 +396,17 @@ fn execute<T>(
     let result = runtime.block_on(futures_lite::future::or(
         async {
             tx.closed().await;
-            Err("已取消。")
+            Err(CANCELLED)
         },
         async {
-            tokio::time::timeout(timeout, exchange(client, request))
+            diag!(
+                Debug,
+                "http.send",
+                id = trace.id,
+                timeout_ms = timeout.as_millis(),
+                elapsed_ms = trace.started.elapsed().as_millis()
+            );
+            tokio::time::timeout(timeout, exchange(client, request, trace))
                 .await
                 .map_err(|_| TIMEOUT_ERROR)?
         },
@@ -363,9 +416,30 @@ fn execute<T>(
     result
 }
 
-async fn exchange(client: Client, request: Request) -> Result<String, &'static str> {
-    let mut response = client.execute(request).await.map_err(|_| NETWORK_ERROR)?;
-    match response.status().as_u16() {
+async fn exchange(
+    client: Client,
+    request: Request,
+    trace: &mut Trace,
+) -> Result<String, &'static str> {
+    let mut response = client.execute(request).await.map_err(|error| {
+        diag!(
+            Debug,
+            "http.failed",
+            id = trace.id,
+            connect = error.is_connect(),
+            timeout = error.is_timeout()
+        );
+        NETWORK_ERROR
+    })?;
+    trace.status = response.status().as_u16();
+    diag!(
+        Debug,
+        "http.headers",
+        id = trace.id,
+        status = trace.status,
+        elapsed_ms = trace.started.elapsed().as_millis()
+    );
+    match trace.status {
         200 => {}
         401 | 403 => return Err("请检查 DeepSeek 密钥或权限。"),
         402 => return Err("DeepSeek 余额不足。"),
@@ -373,13 +447,28 @@ async fn exchange(client: Client, request: Request) -> Result<String, &'static s
         _ => return Err("DeepSeek 暂时无法回复。"),
     }
     let mut body = Vec::new();
-    while let Some(chunk) = response.chunk().await.map_err(|_| NETWORK_ERROR)? {
+    while let Some(chunk) = response.chunk().await.map_err(|_| {
+        diag!(Debug, "http.interrupted", id = trace.id, bytes = body.len());
+        NETWORK_ERROR
+    })? {
         if chunk.len() > RESPONSE_LIMIT - body.len() {
+            diag!(Debug, "http.response_too_large", id = trace.id);
             return Err(INVALID_REPLY);
         }
         body.extend_from_slice(&chunk);
     }
-    let data: Value = serde_json::from_slice(&body).map_err(|_| INVALID_REPLY)?;
+    diag!(
+        Debug,
+        "http.received",
+        id = trace.id,
+        bytes = body.len(),
+        elapsed_ms = trace.started.elapsed().as_millis()
+    );
+    let data: Value = serde_json::from_slice(&body).map_err(|_| {
+        diag!(Debug, "http.invalid_json", id = trace.id);
+        INVALID_REPLY
+    })?;
+    trace.response(&data);
     reply_text(&data["choices"][0]["message"]["content"])
 }
 

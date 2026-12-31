@@ -101,7 +101,7 @@ fn subscribe(hwnd: HWND) -> Result<Receiver<Event>> {
             Ok(()) => {
                 let _ = tx.try_send(Event::Initial(is_unlocked()));
             }
-            Err(error) => eprintln!("Sovpet 无法监听锁屏，已暂停动画：{error:#}"),
+            Err(error) => diag!(Warn, "session.subscribe_failed", code = error.code().0),
         }
     }
     Ok(rx)

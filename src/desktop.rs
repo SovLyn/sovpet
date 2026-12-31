@@ -28,6 +28,7 @@ use motion::{Motion, Pose};
 
 use crate::{
     ai::Mode,
+    diagnostics::error_code,
     platform::{
         self, PET_SIDE as SIDE,
         tray::{Command, Tray},
@@ -94,8 +95,9 @@ impl Pet {
         if let Err(error) = platform::move_pet(window, cx, press.grab, event.position, false, None)
         {
             self.end_press(None, cx);
-            eprintln!("Could not move Sovpet: {error:#}");
+            diag!(Warn, "pet.move_failed", code = error_code(&error));
         } else if self.motion.pose != Pose::Dragging {
+            diag!(Debug, "pet.drag_start");
             self.dismiss_aside(cx);
             self.set_pose(Pose::Dragging, cx);
         }
@@ -112,7 +114,7 @@ impl Pet {
             && let Err(error) =
                 platform::move_pet(window, cx, press.grab, event.position, true, self.pane)
         {
-            eprintln!("Could not drop Sovpet: {error:#}");
+            diag!(Warn, "pet.drop_failed", code = error_code(&error));
         }
         self.end_press(Some(event.position), cx);
     }
@@ -122,6 +124,7 @@ impl Pet {
             return;
         };
         if self.motion.pose == Pose::Dragging {
+            diag!(Debug, "pet.drag_end", dropped = release.is_some());
             // A completed drop blinks once. Cancellation just resets the pose.
             let blink = release.is_some() && self.blink.is_some();
             self.set_pose(if blink { Pose::Closing } else { Pose::Idle }, cx);
@@ -137,6 +140,7 @@ impl Pet {
     fn dismiss_chat(&mut self, cx: &mut App) {
         self.picker = None;
         if let Some(pane) = self.pane.take() {
+            diag!(Debug, "pane.dismiss", composing = pane.kind.is_composer());
             let _ = pane
                 .window
                 .update(cx, |_, window, _| window.remove_window());
@@ -157,11 +161,24 @@ impl Pet {
         cx: &mut Context<Self>,
     ) {
         use absence::Transition;
+        use platform::session::Change;
+        diag!(
+            Debug,
+            "session.event",
+            kind = match change {
+                Change::Lock => "lock",
+                Change::Unlock => "unlock",
+                Change::Suspend => "suspend",
+                Change::ResumeAutomatic => "resume_auto",
+                Change::ResumeActivity => "resume_active",
+            }
+        );
         match self
             .absence
             .observe(change, at, platform::session::is_unlocked)
         {
             Transition::Pause => {
+                diag!(Debug, "session.pause");
                 self.motion.unlocked = false;
                 self.reset_motion(cx);
                 self.close_memory_panel(cx);
@@ -169,6 +186,7 @@ impl Pet {
                 self.sync_asides(handle, cx);
             }
             Transition::Resume(elapsed) if !self.motion.unlocked => {
+                diag!(Debug, "session.resume", known_start = elapsed.is_some());
                 self.motion.unlocked = true;
                 self.reset_motion(cx);
                 self.sync_asides(handle, cx);
@@ -176,7 +194,7 @@ impl Pet {
                     self.on_return(handle, elapsed, cx);
                 }
             }
-            Transition::Resume(_) | Transition::Ignore => {}
+            Transition::Resume(_) | Transition::Ignore => diag!(Debug, "session.ignore"),
         }
     }
 
@@ -190,6 +208,7 @@ impl Pet {
             while let Ok(event) = events.recv().await {
                 let Ok(recover) = this.update(cx, |pet, cx| match event {
                     Event::Initial(unlocked) => {
+                        diag!(Debug, "session.initial", unlocked = unlocked);
                         subscribed = true;
                         pet.motion.unlocked = unlocked;
                         pet.reset_motion(cx);
@@ -204,8 +223,17 @@ impl Pet {
                         None
                     }
                     // The active drag owns the anchor and may straddle the seam.
-                    Event::DpiChanged if pet.press.as_ref().is_some_and(|p| p.dragged) => None,
+                    Event::DpiChanged if pet.press.as_ref().is_some_and(|p| p.dragged) => {
+                        diag!(Debug, "display.drag_dpi");
+                        None
+                    }
                     Event::DpiChanged | Event::DisplayChanged => {
+                        diag!(
+                            Debug,
+                            "display.changed",
+                            dpi = event == Event::DpiChanged,
+                            visible = pet.motion.visible
+                        );
                         pet.picker = None;
                         pet.end_press(None, cx);
                         Some((pet.motion.visible, pet.pane))
@@ -215,11 +243,11 @@ impl Pet {
                 };
                 if let Some((visible, pane)) = recover {
                     if let Err(error) = platform::sync_display(handle, cx, visible) {
-                        eprintln!("Sovpet 工作区恢复失败：{error:#}");
+                        diag!(Warn, "display.recovery_failed", code = error_code(&error));
                     } else if let Some(pane) = pane
                         && let Err(error) = pane.follow(handle, cx)
                     {
-                        eprintln!("Sovpet 文字窗口定位失败：{error:#}");
+                        diag!(Warn, "pane.follow_failed", code = error_code(&error));
                     }
                 }
             }
@@ -268,7 +296,10 @@ fn open_with_store(
     store: crate::memory::Store,
 ) -> Result<()> {
     chat_input::bind_keys(cx);
-    let (tray, events) = Tray::install(&skin.idle)?;
+    let (tray, events) = Tray::install(&skin.idle).inspect_err(|error| {
+        diag!(Error, "tray.install_failed", code = error_code(error));
+    })?;
+    diag!(Debug, "tray.ready");
     let pet = Pet {
         tray,
         mode,
@@ -310,7 +341,7 @@ fn open_with_store(
     let handle = cx.open_window(options, |window, cx| {
         cx.new(|cx: &mut Context<Pet>| {
             if let Err(error) = Pet::watch_desktop(window, cx) {
-                eprintln!("Sovpet 无法监听显示器和锁屏变化，已暂停动画：{error:#}");
+                diag!(Warn, "session.watch_failed", code = error_code(&error));
             }
             let mut last_size = None;
             cx.observe_window_bounds(window, move |pet, window, _| {
@@ -321,7 +352,14 @@ fn open_with_store(
                     return;
                 }
                 last_size = Some(size);
+                diag!(
+                    Debug,
+                    "pet.resize",
+                    width = size.width,
+                    height = size.height
+                );
                 if let Err(error) = platform::shape::apply(window, &pet.idle, size) {
+                    diag!(Error, "pet.shape_failed", code = error_code(&error));
                     platform::report_error(&format!("Sovpet 窗口轮廓设置失败：{error:#}"));
                     window.remove_window();
                 }
@@ -343,9 +381,11 @@ fn open_with_store(
                         .memory_panel
                         .is_some_and(|panel| !windows.contains(&panel.into()))
                     {
+                        diag!(Debug, "memory.panel_closed");
                         pet.memory_panel = None;
                     }
                     if pet.pane.is_some_and(|pane| !windows.contains(&pane.window)) {
+                        diag!(Debug, "pane.closed");
                         pet.picker = None;
                         pet.pane = None;
                     }
@@ -359,6 +399,7 @@ fn open_with_store(
     // update so its resize callback can update the viewport and draw the first frame.
     cx.spawn(async move |cx| {
         if let Err(error) = platform::show_pet(handle.into(), cx) {
+            diag!(Error, "pet.show_failed", code = error_code(&error));
             platform::report_error(&format!("Sovpet 显示失败：{error:#}"));
             let _ = cx.update(|cx| cx.quit());
             return;
@@ -368,6 +409,7 @@ fn open_with_store(
             pet.reset_motion(cx);
             pet.sync_asides(handle, cx);
         });
+        diag!(Info, "pet.ready");
         while let Ok(command) = events.recv().await {
             // The tray reflects the user's intent, not a native show flag that
             // Windows or the framework may change while replacing a display.
@@ -376,6 +418,22 @@ fn open_with_store(
             else {
                 break;
             };
+            diag!(
+                Debug,
+                "tray.command",
+                action = match command {
+                    Command::Quit => "quit",
+                    Command::QuietChanged => "quiet",
+                    Command::Toggle => "toggle",
+                    Command::Hide => "hide",
+                    Command::Memory => "memory",
+                    Command::NewConversation => "new_conversation",
+                    Command::Chat { restore: true } => "chat_tray",
+                    Command::Chat { restore: false } => "chat_pet",
+                },
+                visible = visible,
+                unlocked = unlocked
+            );
             let show = match command {
                 Command::Quit => {
                     let _ = handle.update(cx, |pet, window, cx| {
@@ -387,14 +445,17 @@ fn open_with_store(
                     break;
                 }
                 Command::QuietChanged => {
-                    let _ = handle.update(cx, |pet, _, cx| pet.sync_asides(handle, cx));
+                    let _ = handle.update(cx, |pet, _, cx| {
+                        diag!(Debug, "tray.quiet", enabled = pet.tray.quiet());
+                        pet.sync_asides(handle, cx);
+                    });
                     continue;
                 }
                 Command::Hide => false,
                 Command::Toggle => !visible,
                 Command::Memory => {
                     if unlocked && let Err(error) = memory_panel::open(handle, cx) {
-                        eprintln!("Sovpet 无法打开记忆页：{error:#}");
+                        diag!(Warn, "memory.panel_failed", code = error_code(&error));
                     }
                     continue;
                 }
@@ -413,16 +474,17 @@ fn open_with_store(
                         continue;
                     }
                     if !visible && let Err(error) = set_pet_visible(handle, cx, true) {
-                        eprintln!("Sovpet 无法恢复角色：{error:#}");
+                        diag!(Warn, "pet.restore_failed", code = error_code(&error));
                         continue;
                     }
                     if let Err(error) = chat::open(handle, cx) {
-                        eprintln!("Sovpet 输入窗打开失败：{error:#}");
+                        diag!(Warn, "chat.open_failed", code = error_code(&error));
                     }
                     continue;
                 }
             };
             if let Err(error) = set_pet_visible(handle, cx, show) {
+                diag!(Error, "pet.visibility_failed", code = error_code(&error));
                 platform::report_error(&format!("Sovpet 显示切换失败：{error:#}"));
             }
         }
@@ -439,6 +501,7 @@ fn set_pet_visible(
     platform::set_visible(handle.into(), cx, visible)?;
     handle.update(cx, |pet, _, cx| {
         pet.motion.visible = visible;
+        diag!(Debug, "pet.visibility", visible = visible);
         if !visible {
             pet.close_memory_panel(cx);
             pet.dismiss_chat(cx);

@@ -272,12 +272,20 @@ pub fn move_pet(
             return;
         };
         if let Err(error) = drag_to(hwnd, cursor, grab, drop) {
-            eprintln!("Could not position Sovpet: {error:#}");
+            diag!(
+                Warn,
+                "pet.position_failed",
+                code = crate::diagnostics::error_code(&error)
+            );
         } else if drop
             && let Some(pane) = pane
             && let Err(error) = pane.follow(handle, cx)
         {
-            eprintln!("Sovpet 文字窗口定位失败：{error:#}");
+            diag!(
+                Warn,
+                "pane.drop_follow_failed",
+                code = crate::diagnostics::error_code(&error)
+            );
         }
     })
     .detach();

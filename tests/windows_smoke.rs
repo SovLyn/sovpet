@@ -258,6 +258,17 @@ fn exercise_pet(snowcap: bool) {
     }
     pet.post(window, WM_CLOSE, 0, 0);
     assert!(wait_for("graceful exit", || pet.0.try_wait().unwrap()).success());
+    // Graceful shutdown must drain only this child's isolated profile log.
+    let debug = cfg!(debug_assertions);
+    let profile = if debug { "debug" } else { "release" };
+    let mut log = String::new();
+    for file in std::fs::read_dir(local.path().join("Sovpet/logs").join(profile)).unwrap() {
+        log.push_str(&std::fs::read_to_string(file.unwrap().path()).unwrap());
+    }
+    assert!(log.contains("app.start") && log.contains("pet.ready") && log.contains("app.stop"));
+    assert_eq!(log.contains("pet.drag_start"), debug);
+    assert_eq!(log.contains("tray.command"), debug);
+    assert!(!log.contains("request.start"));
 }
 
 fn work_and_dpi(monitor: HMONITOR) -> (RECT, u32) {

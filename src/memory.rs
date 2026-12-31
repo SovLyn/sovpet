@@ -197,7 +197,7 @@ fn contains_any(text: &str, terms: &[&str]) -> bool {
 }
 
 // Conservative second line of defense, not a promise of perfect PII detection.
-fn sensitive(text: &str) -> bool {
+pub(crate) fn sensitive(text: &str) -> bool {
     let lower = text.to_lowercase();
     const PRIVATE: &str = "密码 密钥 秘钥 验证码 账号 账户 手机号 联系方式 证件号 车牌 住在 家在 住的地方
         电话 住址 地址 我住 身份证 护照 邮箱 微信号 患有 病史 治疗 药物 血压 糖尿病 健康状况 医保
