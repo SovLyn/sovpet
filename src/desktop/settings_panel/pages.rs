@@ -8,6 +8,7 @@ use crate::ai::Mode;
 pub(super) enum Page {
     General,
     Model,
+    Persona,
     Memory,
     Privacy,
 }
@@ -16,7 +17,8 @@ impl Page {
     fn label(self) -> &'static str {
         match self {
             Self::General => "通用",
-            Self::Model => "模型与密钥",
+            Self::Model => "云端",
+            Self::Persona => "性格提示词",
             Self::Memory => "记忆",
             Self::Privacy => "日志与隐私",
         }
@@ -49,6 +51,8 @@ impl Panel {
         }
         self.cancel(cx);
         self.key.reset();
+        self.enrolling = false;
+        self.persona_editor = None;
         if next == Page::Memory {
             self.journal
                 .update(cx, |state, cx| state.apply(Change::Read, cx));
@@ -156,9 +160,15 @@ impl Render for Panel {
             _ => ("●  离线", false),
         };
         let mut tabs = row().gap(px(4.));
-        for (i, page) in [Page::General, Page::Model, Page::Memory, Page::Privacy]
-            .into_iter()
-            .enumerate()
+        for (i, page) in [
+            Page::General,
+            Page::Model,
+            Page::Persona,
+            Page::Memory,
+            Page::Privacy,
+        ]
+        .into_iter()
+        .enumerate()
         {
             let active = self.page == page;
             tabs = tabs.child(
@@ -194,6 +204,7 @@ impl Render for Panel {
                 .p(px(18.))
                 .child(match page {
                     Page::Model => self.model_page(window, cx),
+                    Page::Persona => self.persona_page(cx),
                     Page::General => self.general_page(cx),
                     Page::Privacy => self.privacy_page(cx),
                     Page::Memory => unreachable!(),

@@ -48,6 +48,7 @@ fn settings_in_real_windows() {
     }
     assert!(text.contains("settings.saved"));
     assert!(!text.contains("sk-Replacement") && !text.contains("discard-on-tab"));
+    assert!(!text.contains("个性哨兵"));
 }
 
 async fn wait(cx: &mut AsyncApp, check: impl Fn(&AsyncApp) -> bool) -> Result<()> {
@@ -78,10 +79,20 @@ async fn exercise(pet: WindowHandle<Pet>, store: Store, cx: &mut AsyncApp) -> Re
     .await?;
     let panel = pet.read_with(cx, |p, _| p.settings_panel.unwrap())?;
     Timer::after(Duration::from_millis(120)).await;
-    let (hwnd, scale) = panel.update(cx, |s, w, _| {
-        assert!(s.page == Page::Model);
+    let (hwnd, scale) = panel.update(cx, |s, w, cx| {
+        assert!(s.page == Page::Model && !s.enrolling);
+        s.switch_cloud(cx);
+        assert!(s.key.prompt == Some(Prompt::Enable));
+        s.confirm_model(cx);
+        assert!(s.enrolling);
+        s.switch_cloud(cx);
+        assert!(!s.enrolling);
+        s.switch_cloud(cx);
+        s.confirm_model(cx);
         (crate::platform::hwnd(w).unwrap(), w.scale_factor())
     })?;
+    ensure!(!store.has_key() && store.mode() == Mode::Local);
+    Timer::after(Duration::from_millis(90)).await;
     // Click inside the rendered API Key field, using client coordinates.
     let field = LPARAM(((142. * scale) as isize) << 16 | (120. * scale) as isize);
     for msg in [WM_MOUSEMOVE, WM_LBUTTONDOWN, WM_LBUTTONUP] {
@@ -120,11 +131,15 @@ async fn exercise(pet: WindowHandle<Pet>, store: Store, cx: &mut AsyncApp) -> Re
     }
     let idle = |cx: &AsyncApp| prefs.read_with(cx, |s, _| !s.busy).unwrap_or(false);
     wait(cx, idle).await?;
-    ensure!(store.has_key() && store.mode() == Mode::Local);
+    ensure!(store.has_key() && store.mode() == Mode::DeepSeek);
+    panel.update(cx, |s, _, cx| s.switch_cloud(cx))?;
+    wait(cx, idle).await?;
+    ensure!(store.mode() == Mode::Local);
     panel.update(cx, |s, _, cx| {
         s.switch_cloud(cx);
         assert!(s.key.prompt == Some(Prompt::Enable));
         s.confirm_model(cx);
+        assert!(!s.enrolling);
     })?;
     wait(cx, idle).await?;
     ensure!(pet.read_with(cx, |p, cx| p.mode(cx))? == Mode::DeepSeek);
@@ -142,15 +157,40 @@ async fn exercise(pet: WindowHandle<Pet>, store: Store, cx: &mut AsyncApp) -> Re
     })?;
     wait(cx, idle).await?;
     ensure!(store.key().unwrap().as_str() == "sk-Replacement");
-    panel.update(cx, |s, _, cx| s.switch_cloud(cx))?;
-    wait(cx, idle).await?;
-    ensure!(store.has_key() && store.mode() == Mode::Local);
     panel.update(cx, |s, _, cx| {
         s.key.prompt = Some(Prompt::Delete);
         s.confirm_model(cx);
     })?;
     wait(cx, idle).await?;
     ensure!(!store.has_key() && pet.read_with(cx, |p, cx| p.mode(cx))? == Mode::Local);
+    panel.update(cx, |s, w, cx| {
+        s.switch(Page::Persona, cx);
+        s.edit_persona(false, w, cx);
+    })?;
+    Timer::after(Duration::from_millis(100)).await;
+    panel.update(cx, |s, w, cx| {
+        use gpui::EntityInputHandler;
+        let input = s.persona_editor.as_ref().unwrap();
+        input.update(cx, |editor, cx| {
+            editor.replace_text_in_range(
+                Some(0..crate::ai::DEFAULT_PERSONA.encode_utf16().count()),
+                "个性哨兵\n说短句",
+                w,
+                cx,
+            )
+        });
+        s.save_persona(cx);
+    })?;
+    wait(cx, idle).await?;
+    ensure!(store.persona().text() == Some("个性哨兵\n说短句"));
+    ensure!(prefs.read_with(cx, |p, _| p.persona.text() == Some("个性哨兵\n说短句"))?);
+    panel.update(cx, |s, w, cx| {
+        s.edit_persona(true, w, cx);
+        assert!(store.persona().text().is_some());
+        s.save_persona(cx);
+    })?;
+    wait(cx, idle).await?;
+    ensure!(store.persona().text().is_none() && store.mode() == Mode::Local);
     panel.update(cx, |s, _, cx| {
         s.switch(Page::General, cx);
         s.toggle_quiet(cx);

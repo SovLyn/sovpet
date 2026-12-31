@@ -25,6 +25,8 @@ GEMINI.md
 !.env.example
 *.key
 *.key.dpapi
+sovpet-persona.txt
+.sovpet-persona.txt.*.tmp
 .*.key.dpapi.*.tmp
 *.pem
 *.p12

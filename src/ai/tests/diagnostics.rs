@@ -50,7 +50,14 @@ fn isolated_profile_and_redaction() {
     };
     let listener = loopback::listen();
     let mode = Mode::Loopback(listener.local_addr().unwrap().port());
-    let rx = send(mode, "正文哨兵\n伪造行".into(), None, Some(ctx));
+    let persona = Persona::custom("性格哨兵").unwrap();
+    let rx = send(
+        mode,
+        "正文哨兵\n伪造行".into(),
+        None,
+        Some(ctx),
+        persona.clone(),
+    );
     let (stream, _) = loopback::accept_request(&listener).unwrap();
     let nested = json!({"reply":"回复哨兵", "memories":[{"text":"不应复制候选"}]});
     let body = json!({"choices":[{"message":{"content":nested.to_string(),"reasoning_content":"不应复制推理"}}]});
@@ -59,8 +66,12 @@ fn isolated_profile_and_redaction() {
     assert_eq!(answer.text, "回复哨兵");
     let id = answer.request_id;
 
-    let rx = send(mode, "SK-KeyCanary".into(), None, None);
-    let (stream, _) = loopback::accept_request(&listener).unwrap();
+    let rx = send(mode, "SK-KeyCanary".into(), None, None, persona.clone());
+    let (stream, data) = loopback::accept_request(&listener).unwrap();
+    assert_eq!(
+        data["messages"][0]["content"],
+        system_prompt(&persona, TEXT_RULES)
+    );
     let body = json!({"choices":[{"message":{"content":"Authorization: Bearer KeyCanary"},"finish_reason":"不应复制结束原因"}]});
     loopback::respond(stream, 200, &body.to_string()).unwrap();
     rx.recv_blocking().unwrap();
@@ -70,21 +81,32 @@ fn isolated_profile_and_redaction() {
         "不应复制图文问题".into(),
         Some(synthetic_png(3)),
         None,
+        persona.clone(),
     );
-    let (stream, _) = loopback::accept_request(&listener).unwrap();
+    let (stream, data) = loopback::accept_request(&listener).unwrap();
+    assert_eq!(
+        data["messages"][0]["content"],
+        system_prompt(&persona, IMAGE_RULES)
+    );
+    assert_eq!(data["messages"].as_array().unwrap().len(), 2);
     let body = json!({"choices":[{"message":{"content":"不应复制图文回复"}}]});
     loopback::respond(stream, 200, &body.to_string()).unwrap();
     rx.recv_blocking().unwrap();
-    let rx = greeting(mode, Away::HourOrMore, 12);
-    let (stream, _) = loopback::accept_request(&listener).unwrap();
+    let rx = greeting(mode, Away::HourOrMore, 12, persona.clone());
+    let (stream, data) = loopback::accept_request(&listener).unwrap();
+    assert_eq!(
+        data["messages"][0]["content"],
+        system_prompt(&persona, GREETING_RULES)
+    );
+    assert_eq!(data["messages"].as_array().unwrap().len(), 2);
     loopback::respond(stream, 429, "不应复制错误正文").unwrap();
     assert!(rx.recv_blocking().is_err());
-    let rx = send(mode, "空回复测试".into(), None, None);
+    let rx = send(mode, "空回复测试".into(), None, None, Persona::default());
     let (stream, _) = loopback::accept_request(&listener).unwrap();
     let body = json!({"choices":[{"message":{"content":""}, "finish_reason":"length"}], "usage":{"total_tokens":321}});
     loopback::respond(stream, 200, &body.to_string()).unwrap();
     assert_eq!(rx.recv_blocking().unwrap().text, EMPTY_REPLY);
-    let rx = send(mode, "取消测试".into(), None, None);
+    let rx = send(mode, "取消测试".into(), None, None, Persona::default());
     let (stream, _) = loopback::accept_request(&listener).unwrap();
     rx.close();
     assert!(loopback::disconnected(stream));
@@ -128,6 +150,7 @@ fn isolated_profile_and_redaction() {
     for forbidden in [
         "不应复制",
         "KeyCanary",
+        "性格哨兵",
         "\n伪造行",
         "Bearer",
         "dummy",

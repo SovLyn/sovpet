@@ -178,7 +178,7 @@ fn finish(
     with_memory: bool,
     cx: &mut AsyncApp,
 ) -> Result<()> {
-    let Ok(Some((mut pane, mode, message, journal))) = pet.update(cx, |pet, _, cx| {
+    let Ok(Some((mut pane, mode, message, journal, persona))) = pet.update(cx, |pet, _, cx| {
         // Ignore events from a closed or superseded input, including repeated
         // sends after this very window has already become the reply.
         let pane = pet
@@ -190,7 +190,13 @@ fn finish(
             pet.dismiss_chat(cx);
             return None;
         };
-        Some((pane, pet.mode(cx), message, pet.journal.clone()))
+        Some((
+            pane,
+            pet.mode(cx),
+            message,
+            pet.journal.clone(),
+            pet.preferences.read(cx).persona.clone(),
+        ))
     }) else {
         return Ok(());
     };
@@ -240,7 +246,7 @@ fn finish(
                     reply.wait(
                         pet,
                         source,
-                        ai::send(mode, message.text, message.png, context),
+                        ai::send(mode, message.text, message.png, context, persona),
                         cx,
                     );
                 }

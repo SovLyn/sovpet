@@ -75,11 +75,18 @@ pub(super) enum ComposerEvent {
     Cancelled,
 }
 
+#[derive(PartialEq, Eq)]
+enum Field {
+    Chat,
+    Correction,
+    Persona,
+}
+
 pub(super) struct Composer {
     focus: FocusHandle,
     cloud: bool,
     with_memory: bool,
-    correction: bool,
+    field: Field,
     attachment: Attachment,
     submitted: bool,
     text: String,
@@ -105,7 +112,7 @@ impl Composer {
             focus: cx.focus_handle(),
             cloud,
             with_memory,
-            correction: false,
+            field: Field::Chat,
             attachment: Attachment::Empty,
             submitted: false,
             text: String::new(),
@@ -123,9 +130,24 @@ impl Composer {
 
     pub(super) fn correction(text: String, cx: &mut Context<Self>) -> Self {
         let mut editor = Self::new(false, false, cx);
-        editor.correction = true;
+        editor.field = Field::Correction;
         editor.commit(0..0, &text);
         editor
+    }
+
+    pub(super) fn persona(text: String, cx: &mut Context<Self>) -> Self {
+        let mut editor = Self::new(false, false, cx);
+        editor.field = Field::Persona;
+        editor.commit(0..0, &text);
+        editor
+    }
+
+    pub(super) fn prompt_text(&self) -> Option<String> {
+        if self.over_limit {
+            None
+        } else {
+            self.corrected()
+        }
     }
 
     pub(super) fn corrected(&self) -> Option<String> {
@@ -151,7 +173,11 @@ impl Composer {
     }
 
     fn visible_rows(&self) -> usize {
-        logical_lines(&self.text).take(COMPOSER_MAX_ROWS).count()
+        if self.field == Field::Persona {
+            8
+        } else {
+            logical_lines(&self.text).take(COMPOSER_MAX_ROWS).count()
+        }
     }
 
     fn selection(&self) -> Range<usize> {
@@ -176,6 +202,7 @@ impl Composer {
         self.wheel_y = None;
         let selection = self.selection();
         match *action {
+            Edit::Send if self.field == Field::Persona => self.commit(selection, "\n"),
             Edit::Send => self.send(cx),
             Edit::NewLine => self.commit(selection, "\n"),
             Edit::Cancel => self.cancel(cx),
@@ -232,7 +259,7 @@ impl Composer {
             && self.marked.is_none()
             && let Some(turn) = self.attachment.turn(sendable(&self.text))
         {
-            self.submitted = !self.correction;
+            self.submitted = self.field == Field::Chat;
             cx.emit(ComposerEvent::Sent(turn));
         }
     }
@@ -327,7 +354,7 @@ impl Composer {
         let Some(layout) = self.layout.as_ref().filter(|_| self.marked.is_none()) else {
             return;
         };
-        let max = layout.rows.len().saturating_sub(COMPOSER_MAX_ROWS);
+        let max = layout.rows.len().saturating_sub(layout.visible);
         let delta = event.delta.pixel_delta(px(LINE_HEIGHT)).y;
         if max > 0 && delta != px(0.) {
             let y = self
@@ -628,6 +655,7 @@ struct EditorGeometry {
     rows: Vec<Row>,
     bounds: Bounds<Pixels>,
     first: usize,
+    visible: usize,
     active: usize,
     scroll_x: Pixels,
 }
@@ -654,7 +682,7 @@ impl EditorGeometry {
     }
 
     fn index_at(&self, position: Point<Pixels>) -> usize {
-        let count = self.rows.len().min(COMPOSER_MAX_ROWS);
+        let count = self.visible;
         let offset = (f32::from(position.y - self.bounds.top()) / LINE_HEIGHT) as usize;
         let row = self.first + offset.min(count - 1);
         self.rows[row].index_at(position.x - self.bounds.left() + self.scroll(row))
@@ -708,24 +736,27 @@ impl Element for EditorLine {
         let editor = self.0.read(cx);
         let placeholder = editor.text.is_empty();
         let font = window.text_style().font();
-        let rows = logical_lines(&editor.text)
-            .map(|range| {
-                let text = if placeholder {
-                    if editor.attachment.has_preview() {
-                        "选填问题，也可只发图…"
-                    } else if editor.correction {
-                        "输入纠正后的记忆…"
-                    } else if editor.cloud && editor.with_memory {
-                        "发送给 DeepSeek · 含记忆…"
-                    } else if editor.cloud {
-                        "发送给 DeepSeek…"
-                    } else {
-                        "输入点什么…"
-                    }
+        let mut rows = Vec::new();
+        for range in logical_lines(&editor.text) {
+            let text = if placeholder {
+                if editor.attachment.has_preview() {
+                    "选填问题，也可只发图…"
+                } else if editor.field == Field::Persona {
+                    "例如：叫我船长，简短回答，偶尔开个玩笑。"
+                } else if editor.field == Field::Correction {
+                    "输入纠正后的记忆…"
+                } else if editor.cloud && editor.with_memory {
+                    "发送给 DeepSeek · 含记忆…"
+                } else if editor.cloud {
+                    "发送给 DeepSeek…"
                 } else {
-                    &editor.text[range.clone()]
-                };
-                let line = window.text_system().shape_line(
+                    "输入点什么…"
+                }
+            } else {
+                &editor.text[range.clone()]
+            };
+            let shape = |text: &str| {
+                window.text_system().shape_line(
                     text.to_owned().into(),
                     px(15.),
                     &[TextRun {
@@ -737,20 +768,41 @@ impl Element for EditorLine {
                         strikethrough: None,
                     }],
                     None,
-                );
-                Row { range, line }
-            })
-            .collect();
+                )
+            };
+            let line = shape(text);
+            let width = (bounds.size.width - px(2.)).max(px(1.));
+            if editor.field != Field::Persona || placeholder || line.width <= width {
+                rows.push(Row { range, line });
+                continue;
+            }
+            // Wrap the settings editor without adding newlines to the saved prompt.
+            let mut start = 0;
+            while start < text.len() {
+                let next = line
+                    .index_for_x(line.x_for_index(start) + width)
+                    .unwrap_or(text.len());
+                let end = text
+                    .floor_char_boundary(next)
+                    .max(text.ceil_char_boundary(start + 1));
+                rows.push(Row {
+                    range: range.start + start..range.start + end,
+                    line: shape(&text[start..end]),
+                });
+                start = end;
+            }
+        }
+        let count = editor.visible_rows().min(rows.len());
         let mut layout = EditorGeometry {
             text: editor.text.clone(),
             rows,
             bounds,
             first: 0,
+            visible: count,
             active: 0,
             scroll_x: px(0.),
         };
         let active = layout.row_at(editor.caret);
-        let count = editor.visible_rows();
         let previous = editor.layout.as_ref();
         layout.first = previous.map_or(0, |old| old.first).clamp(
             (active + 1).saturating_sub(count),
@@ -794,7 +846,7 @@ impl Element for EditorLine {
         window.handle_input(&focus, ElementInputHandler::new(bounds, self.0.clone()), cx);
 
         window.with_content_mask(Some(ContentMask { bounds }), |window| {
-            let end = (layout.first + COMPOSER_MAX_ROWS).min(layout.rows.len());
+            let end = (layout.first + layout.visible).min(layout.rows.len());
             for index in layout.first..end {
                 let row = &layout.rows[index];
                 let top = layout.top(index);

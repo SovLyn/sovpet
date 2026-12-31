@@ -47,7 +47,7 @@ fn only_an_explicit_valid_switch_enables_cloud_chat() {
 fn one_bounded_non_thinking_turn_with_sensitive_auth() {
     let client = client_builder().https_only(true).build().unwrap();
     let message = "你好\n\"🙂\"";
-    let request = build_request(&client, "dummy", message, None).unwrap();
+    let request = build_request(&client, "dummy", message, None, &Persona::default()).unwrap();
     assert_eq!(
         request.url().as_str(),
         "https://api.deepseek.com/chat/completions"
@@ -63,14 +63,15 @@ fn one_bounded_non_thinking_turn_with_sensitive_auth() {
             "model": "deepseek-flash", "stream": false, "thinking": {"type": "disabled"},
             "max_tokens": 256,
             "messages": [
-                {"role": "system", "content": DEFAULT_SYSTEM_PROMPT},
+                {"role": "system", "content": system_prompt(&Persona::default(), TEXT_RULES)},
                 {"role": "user", "content": message},
             ],
         })
     );
-    assert!(build_request(&client, "dummy", " \n", None).is_err());
-    assert!(build_request(&client, "dummy", &"猫".repeat(2000), None).is_ok());
-    assert!(build_request(&client, "dummy", &"猫".repeat(2001), None).is_err());
+    let build = |text: &str| build_request(&client, "dummy", text, None, &Persona::default());
+    assert!(build(" \n").is_err());
+    assert!(build(&"猫".repeat(2000)).is_ok());
+    assert!(build(&"猫".repeat(2001)).is_err());
     assert_eq!(TIMEOUT, Duration::from_secs(30));
 }
 
@@ -90,7 +91,7 @@ fn greetings_send_only_two_coarse_hints_and_have_a_smaller_budget() {
         (Away::HourOrMore, 12, "离开一小时以上，现在是下午。"),
         (Away::HourOrMore, 18, "离开一小时以上，现在是晚上。"),
     ] {
-        let rx = greeting(mode, away, hour);
+        let rx = greeting(mode, away, hour, Persona::default());
         let (stream, body) = loopback::accept_request(&listener).unwrap();
         assert_eq!(
             body,
@@ -98,7 +99,7 @@ fn greetings_send_only_two_coarse_hints_and_have_a_smaller_budget() {
                 "model": "deepseek-flash", "stream": false, "thinking": {"type": "disabled"},
                 "max_tokens": 64,
                 "messages": [
-                    {"role": "system", "content": GREETING_PROMPT},
+                    {"role": "system", "content": system_prompt(&Persona::default(), GREETING_RULES)},
                     {"role": "user", "content": hint},
                 ],
             })
@@ -122,7 +123,7 @@ fn failed_or_timed_out_greetings_close_silently_without_retries() {
     let mode = Mode::Loopback(listener.local_addr().unwrap().port());
     for disabled in [Mode::Local, Mode::InvalidConfig] {
         assert!(
-            greeting(disabled, Away::HourOrMore, 10)
+            greeting(disabled, Away::HourOrMore, 10, Persona::default())
                 .recv_blocking()
                 .is_err()
         );
@@ -134,7 +135,7 @@ fn failed_or_timed_out_greetings_close_silently_without_retries() {
         (200, "两\n行"),
         (200, "123456789012345678"),
     ] {
-        let rx = greeting(mode, Away::HourOrMore, 10);
+        let rx = greeting(mode, Away::HourOrMore, 10, Persona::default());
         let (stream, _) = loopback::accept_request(&listener).unwrap();
         let body = json!({"choices":[{"message":{"content":text}}]});
         loopback::respond(stream, status, &body.to_string()).unwrap();
@@ -142,7 +143,7 @@ fn failed_or_timed_out_greetings_close_silently_without_retries() {
         assert_eq!(listener.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
     }
     let start = Instant::now();
-    let rx = greeting(mode, Away::HourOrMore, 12);
+    let rx = greeting(mode, Away::HourOrMore, 12, Persona::default());
     let (stream, _) = loopback::accept_request(&listener).unwrap();
     assert!(rx.recv_blocking().is_err());
     assert!((Duration::from_secs(4)..Duration::from_secs(8)).contains(&start.elapsed()));
@@ -155,14 +156,14 @@ fn manual_send_does_not_return_busy_while_cancelled_greeting_unwinds() {
     let _guard = WORKER_TESTS.lock().unwrap();
     let listener = loopback::listen();
     let mode = Mode::Loopback(listener.local_addr().unwrap().port());
-    let pending = greeting(mode, Away::HourOrMore, 12);
+    let pending = greeting(mode, Away::HourOrMore, 12, Persona::default());
     let (first, _) = loopback::accept_request(&listener).unwrap();
     drop(pending);
     let manual = request(mode, "手动".into(), None);
     let second = loopback::accept(&listener, "手动").unwrap();
     assert!(loopback::disconnected(first));
     assert!(
-        greeting(mode, Away::HourOrMore, 12)
+        greeting(mode, Away::HourOrMore, 12, Persona::default())
             .recv_blocking()
             .is_err()
     );
@@ -198,7 +199,13 @@ fn memory_empty_reply_never_learns_or_retries() {
             history,
             facts: vec![],
         };
-        let rx = send(mode, "我喜欢拼图".into(), None, Some(ctx));
+        let rx = send(
+            mode,
+            "我喜欢拼图".into(),
+            None,
+            Some(ctx),
+            Persona::default(),
+        );
         let (stream, _) = loopback::accept_request(&listener).unwrap();
         let body = json!({"choices":[{"finish_reason":"stop","message":{"content":content}}]});
         loopback::respond(stream, 200, &body.to_string()).unwrap();
@@ -231,14 +238,18 @@ fn memory_uses_one_bounded_turn_and_never_crosses_into_images_or_errors() {
     let listener = loopback::listen();
     let mode = Mode::Loopback(listener.local_addr().unwrap().port());
     let text = "我不喝咖啡";
-    let rx = send(mode, text.into(), None, context());
+    let persona = Persona::custom("叫我船长。\n用短句。").unwrap();
+    let rx = send(mode, text.into(), None, context(), persona);
     let (stream, data) = loopback::accept_request(&listener).unwrap();
     let msgs = data["messages"].as_array().unwrap();
     assert_eq!(msgs.len(), 14);
     assert_eq!(data["max_tokens"], 512);
     assert_eq!(data["response_format"], json!({"type":"json_object"}));
     assert_eq!(msgs[0]["role"], "system");
-    assert!(!msgs[0]["content"].as_str().unwrap().contains("叫我芽芽"));
+    let system = msgs[0]["content"].as_str().unwrap();
+    assert!(system.starts_with(AGENT) && system.contains(CAPABILITIES));
+    assert!(system.contains("返回一个 json 对象") && system.ends_with("叫我船长。\n用短句。"));
+    assert!(!system.contains("叫我芽芽") && !system.contains(DEFAULT_PERSONA));
     for (i, pair) in msgs[1..13].chunks(2).enumerate() {
         assert_eq!(pair[0]["role"], "user");
         assert_eq!(
@@ -267,7 +278,7 @@ fn memory_uses_one_bounded_turn_and_never_crosses_into_images_or_errors() {
         r#"{"reply":"正文","memories":"wrong"}"#,
         r#"{"reply":"正文","memories":[{"kind":"#,
     ] {
-        let rx = send(mode, text.into(), None, context());
+        let rx = send(mode, text.into(), None, context(), Persona::default());
         let (stream, _) = loopback::accept_request(&listener).unwrap();
         let body = json!({"choices":[{"message":{"content":raw}}]});
         loopback::respond(stream, 200, &body.to_string()).unwrap();
@@ -276,24 +287,30 @@ fn memory_uses_one_bounded_turn_and_never_crosses_into_images_or_errors() {
         assert!(result.remembered.unwrap().candidates.is_empty());
     }
     let png = synthetic_png(45);
-    let rx = send(mode, text.into(), Some(png.clone()), context());
+    let rx = send(
+        mode,
+        text.into(),
+        Some(png.clone()),
+        context(),
+        Persona::default(),
+    );
     let (stream, data) = loopback::accept_request(&listener).unwrap();
     assert_png_turn(&data, Some(text), &png);
     loopback::respond(stream, 200, &body.to_string()).unwrap();
     assert!(rx.recv_blocking().unwrap().remembered.is_none());
-    let rx = send(mode, text.into(), None, context());
+    let rx = send(mode, text.into(), None, context(), Persona::default());
     let (stream, _) = loopback::accept_request(&listener).unwrap();
     loopback::respond(stream, 429, "private").unwrap();
     let result = rx.recv_blocking().unwrap();
     assert_eq!(result.text, "请求太频繁，稍后再聊吧。");
     assert!(result.remembered.is_none());
-    let rx = send(mode, text.into(), None, context());
+    let rx = send(mode, text.into(), None, context(), Persona::default());
     let (stream, _) = loopback::accept_request(&listener).unwrap();
     store.apply(revision, Change::Enable(false), 3).unwrap();
     loopback::respond(stream, 200, &body.to_string()).unwrap();
     let late = rx.recv_blocking().unwrap();
     assert!(late.remembered.is_none() && late.text.contains("记忆状态"));
-    let result = send(mode, text.into(), None, context())
+    let result = send(mode, text.into(), None, context(), Persona::default())
         .recv_blocking()
         .unwrap();
     assert!(result.remembered.is_none() && result.text.contains("记忆状态"));
@@ -323,7 +340,7 @@ fn assert_png_turn(data: &Value, message: Option<&str>, png: &[u8]) {
             "model": "deepseek-flash", "stream": false, "thinking": {"type": "disabled"},
             "max_tokens": 256,
             "messages": [
-                {"role": "system", "content": IMAGE_SYSTEM_PROMPT},
+                {"role": "system", "content": system_prompt(&Persona::default(), IMAGE_RULES)},
                 {"role": "user", "content": blocks},
             ],
         })
@@ -336,12 +353,14 @@ fn one_png_turn_with_optional_text() {
     let png = synthetic_png(17);
     let note = " 这里\n\"怎么看\"🙂？ ";
     for (message, expected) in [(note, Some(note)), ("", None), (" \n\t", None)] {
-        let request = build_request(&client, "dummy", message, Some(&png)).unwrap();
+        let request =
+            build_request(&client, "dummy", message, Some(&png), &Persona::default()).unwrap();
         let body = request.body().unwrap().as_bytes().unwrap();
         assert_png_turn(&serde_json::from_slice(body).unwrap(), expected, &png);
     }
-    assert!(build_request(&client, "dummy", &"猫".repeat(INPUT_LIMIT), Some(&png)).is_ok());
-    assert!(build_request(&client, "dummy", &"猫".repeat(INPUT_LIMIT + 1), Some(&png)).is_err());
+    let build = |text: &str| build_request(&client, "dummy", text, Some(&png), &Persona::default());
+    assert!(build(&"猫".repeat(INPUT_LIMIT)).is_ok());
+    assert!(build(&"猫".repeat(INPUT_LIMIT + 1)).is_err());
 }
 
 // Exercise the HTTP reader directly so these cases can run in parallel and
@@ -416,7 +435,7 @@ fn worker_recovers_only_on_a_new_send() {
     let missing = spawn_request(move || loopback::prepare_local(port, "未发送", None, None));
     assert_eq!(
         missing.recv_blocking().unwrap(),
-        "无法读取 API Key，请到「设置 → 模型与密钥」重新保存。"
+        "无法读取 API Key，请到「设置 → 云端」重新保存。"
     );
     no_request();
 

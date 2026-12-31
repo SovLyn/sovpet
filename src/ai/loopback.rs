@@ -26,7 +26,13 @@ pub(super) fn prepare_local(
     key: Option<&str>,
 ) -> Result<(Client, Request), &'static str> {
     prepare(Mode::Loopback(port), |client, _| {
-        build_request(client, key.ok_or(MISSING_KEY)?, message, png)
+        build_request(
+            client,
+            key.ok_or(MISSING_KEY)?,
+            message,
+            png,
+            &Persona::default(),
+        )
     })
 }
 
@@ -50,7 +56,7 @@ pub(crate) fn accept(listener: &TcpListener, expected: &str) -> anyhow::Result<T
     anyhow::ensure!(
         data["messages"]
             == json!([
-                {"role": "system", "content": DEFAULT_SYSTEM_PROMPT},
+                {"role": "system", "content": system_prompt(&Persona::default(), TEXT_RULES)},
                 {"role": "user", "content": expected},
             ])
     );

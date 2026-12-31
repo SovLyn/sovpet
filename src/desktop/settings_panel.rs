@@ -5,6 +5,7 @@
 
 mod model;
 mod pages;
+mod persona;
 #[cfg(test)]
 mod tests;
 
@@ -74,6 +75,8 @@ pub(super) fn open(pet: WindowHandle<Pet>, memory: bool, cx: &mut AsyncApp) -> R
                     preferences,
                     page: if memory { Page::Memory } else { Page::Model },
                     key: KeyEditor::new(cx),
+                    enrolling: false,
+                    persona_editor: None,
                     journal,
                     editor: None,
                     confirm: None,
@@ -94,6 +97,8 @@ pub(super) struct Panel {
     preferences: Entity<Preferences>,
     page: Page,
     key: KeyEditor,
+    enrolling: bool,
+    persona_editor: Option<Entity<Composer>>,
     journal: Entity<Journal>,
     editor: Option<Editor>,
     confirm: Option<Confirm>,

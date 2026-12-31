@@ -20,6 +20,8 @@ pub(in crate::desktop) struct Preferences {
     pub(in crate::desktop) busy: bool,
     pub(super) store: Store,
     pub(super) saved: bool,
+    pub(in crate::desktop) persona: settings::Persona,
+    pub(super) persona_notice: &'static str,
     notice: &'static str,
 }
 
@@ -28,6 +30,8 @@ impl Preferences {
         Self {
             mode,
             saved: store.has_key(),
+            persona: store.persona(),
+            persona_notice: "",
             store,
             quiet: false,
             busy: false,
@@ -35,18 +39,27 @@ impl Preferences {
         }
     }
 
-    fn apply(&mut self, update: Update, cx: &mut Context<Self>) {
+    pub(super) fn apply(&mut self, update: Update, cx: &mut Context<Self>) {
         if self.busy {
             return;
         }
+        let mut new_persona = None;
         let message = match &update {
-            Update::Save(_) => "密钥已保存，未发送测试请求。",
-            Update::Delete => "已从本机删除密钥，云端已关闭。",
+            Update::Persona(value) => {
+                new_persona = Some(value.clone());
+                if value.text().is_some() {
+                    "性格已保存，下次云端请求生效。"
+                } else {
+                    "已恢复默认性格。"
+                }
+            }
+            Update::Activate(_) => "已保存并开启云端，未发送测试请求。",
+            Update::Save(_) => "密钥已替换，未发送测试请求。",
+            Update::Delete => "已删除，云端已关闭。",
             Update::Enable(true) => "云端已开启，聊天和回归问候将使用 DeepSeek。",
-            Update::Enable(false) => "已切换到离线，保留已保存的密钥。",
+            Update::Enable(false) => "已切换到离线。",
         };
         self.busy = true;
-        self.notice = "正在保存…";
         cx.notify();
         let store = self.store.clone();
         cx.spawn(async move |this, cx| {
@@ -59,9 +72,8 @@ impl Preferences {
                 .await;
             let _ = this.update(cx, |prefs, cx| {
                 prefs.busy = false;
-                prefs.mode = mode;
-                prefs.saved = saved;
-                prefs.notice = match result {
+                let ok = result.is_ok();
+                let notice = match result {
                     Ok(()) => {
                         diag!(Info, "settings.saved", cloud = mode == Mode::DeepSeek);
                         message
@@ -75,6 +87,16 @@ impl Preferences {
                         "保存失败，请检查配置文件和本机目录权限后重试。"
                     }
                 };
+                if let Some(persona) = new_persona {
+                    if ok {
+                        prefs.persona = persona;
+                    }
+                    prefs.persona_notice = notice;
+                } else {
+                    prefs.mode = mode;
+                    prefs.saved = saved;
+                    prefs.notice = notice;
+                }
                 cx.notify();
             });
         })
@@ -180,6 +202,10 @@ impl Panel {
     }
 
     pub(super) fn save_key(&mut self, cx: &mut Context<Self>) {
+        let prefs = self.preferences.read(cx);
+        if prefs.busy || (!self.enrolling && prefs.mode != Mode::DeepSeek) {
+            return;
+        }
         if !settings::valid_key(&self.key.input) {
             self.key.error = Some("请先输入或粘贴 API Key。");
         } else if self.preferences.read(cx).saved {
@@ -195,10 +221,16 @@ impl Panel {
             &mut self.key.input,
             Zeroizing::new(String::with_capacity(settings::MAX_KEY)),
         );
-        self.update_model(Update::Save(key), cx);
+        let update = if self.enrolling {
+            Update::Activate(key)
+        } else {
+            Update::Save(key)
+        };
+        self.update_model(update, cx);
     }
 
     fn update_model(&mut self, update: Update, cx: &mut Context<Self>) {
+        self.enrolling = false;
         self.key.reset();
         self.preferences
             .update(cx, |prefs, cx| prefs.apply(update, cx));
@@ -208,6 +240,10 @@ impl Panel {
     pub(super) fn confirm_model(&mut self, cx: &mut Context<Self>) {
         match self.key.prompt.take() {
             Some(Prompt::Delete) => self.update_model(Update::Delete, cx),
+            Some(Prompt::Enable) if !self.preferences.read(cx).saved => {
+                self.enrolling = true;
+                cx.notify();
+            }
             Some(Prompt::Enable) => self.update_model(Update::Enable(true), cx),
             Some(Prompt::Replace) => self.write_key(cx),
             None => {}
@@ -215,7 +251,11 @@ impl Panel {
     }
 
     pub(super) fn switch_cloud(&mut self, cx: &mut Context<Self>) {
-        if self.preferences.read(cx).mode == Mode::DeepSeek {
+        if self.enrolling {
+            self.enrolling = false;
+            self.key.reset();
+            cx.notify();
+        } else if self.preferences.read(cx).mode == Mode::DeepSeek {
             self.update_model(Update::Enable(false), cx);
         } else {
             self.key.reset();
@@ -236,8 +276,12 @@ impl Panel {
             let (title, info, label) = match prompt {
                 Prompt::Enable => (
                     "确认开启 DeepSeek？",
-                    "手动聊天和确认发送的截图会发给 DeepSeek。符合条件的回归问候也会自动发起请求，可能计费，没有每日上限。普通搭话始终离线。",
-                    "确认开启",
+                    "手动聊天、确认发送的截图和符合条件的自动回归问候都会向 DeepSeek 发送性格提示词，可能计费，没有每日上限。普通搭话始终离线。",
+                    if saved {
+                        "确认开启"
+                    } else {
+                        "同意并继续配置"
+                    },
                 ),
                 Prompt::Delete => (
                     "删除本机 API Key？",
@@ -265,6 +309,36 @@ impl Panel {
                         ),
                 ),
             );
+        }
+        if !enabled && !self.enrolling {
+            let invalid = prefs.mode == Mode::InvalidConfig;
+            let message = if invalid {
+                "config.toml 无法读取，请检查配置。云端请求已停用。"
+            } else {
+                prefs.notice
+            };
+            return root
+                .child(
+                    group("DeepSeek Flash")
+                        .child(
+                            row()
+                                .justify_between()
+                                .child(status("云端已关闭", false))
+                                .when(!invalid, |r| {
+                                    r.child(
+                                        button(("cloud", 0), "开启云端")
+                                            .bg(rgb(0x19705f))
+                                            .on_click(
+                                                cx.listener(|s, _, _, cx| s.switch_cloud(cx)),
+                                            ),
+                                    )
+                                }),
+                        )
+                        .child(note(
+                            "目前只会收到本地固定回复。开启后可聊天、看图，并在你回来时主动问候。",
+                        )),
+                )
+                .when(!message.is_empty(), |r| r.child(note(message)));
         }
         let focused = self.key.focus.is_focused(window);
         let empty = self.key.input.is_empty();
@@ -321,7 +395,7 @@ impl Panel {
                         })),
                     )
                     .child(
-                        button(("save-key", 0), if saved { "替换" } else { "保存" })
+                        button(("save-key", 0), if saved { "替换" } else { "保存并启用" })
                             .when(!empty, |b| b.bg(rgb(0x19705f)))
                             .on_click(cx.listener(|s, _, _, cx| s.save_key(cx))),
                     ),
@@ -350,9 +424,9 @@ impl Panel {
                     }),
             )
             .child(note(if empty {
-                "仅在本机加密保存。请勿添加 Bearer 前缀，保存不会发起请求。"
+                "仅在本机加密保存，不加 Bearer 前缀。保存不发测试请求。"
             } else {
-                "Enter 保存 · Esc 清空 · 切换页面或窗口会丢弃未保存的密钥。"
+                "Enter 确认 · Esc 清空 · 切换页面或窗口会丢弃未保存的密钥。"
             }));
         let cloud = group("DeepSeek Flash")
             .child(
@@ -362,39 +436,31 @@ impl Panel {
                         if enabled {
                             "云端已开启"
                         } else {
-                            "云端已关闭"
+                            "等待配置 · 保存后启用"
                         },
                         enabled,
                     ))
-                    .when(saved && empty, |r| {
-                        r.child(
-                            button(
-                                ("cloud", 0),
-                                if enabled {
-                                    "关闭云端"
-                                } else {
-                                    "开启云端"
-                                },
-                            )
-                            .on_click(cx.listener(|s, _, _, cx| s.switch_cloud(cx))),
+                    .child(
+                        button(
+                            ("cloud", 0),
+                            if enabled {
+                                "关闭云端"
+                            } else {
+                                "取消开启"
+                            },
                         )
-                    }),
+                        .on_click(cx.listener(|s, _, _, cx| s.switch_cloud(cx))),
+                    ),
             )
-            .child(note(if !saved {
-                "先保存 API Key，再单独开启云端。目前聊天使用本地固定回复。"
+            .child(note(if enabled {
+                "手动聊天与自动回归问候可能计费。关闭云端会保留已保存的密钥。"
             } else {
-                "开启后，手动聊天和自动回归问候可能计费。截图仅在预览并确认发送后上传。"
+                "保存前仍为离线。保存后聊天和自动回归问候将使用 DeepSeek，可能计费。"
             }));
         let message = self
             .key
             .error
-            .unwrap_or(if prefs.mode == Mode::InvalidConfig {
-                "config.toml 无法读取，请检查配置。云端请求已停用。"
-            } else if empty {
-                prefs.notice
-            } else {
-                ""
-            });
+            .unwrap_or(if empty && enabled { prefs.notice } else { "" });
         root.child(keys)
             .when(!message.is_empty(), |r| r.child(note(message)))
             .child(cloud)

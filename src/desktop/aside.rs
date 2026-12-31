@@ -144,7 +144,7 @@ async fn greet(pet: WindowHandle<Pet>, away: Away, cx: &mut AsyncApp) {
     let ready = |state: &Pet| {
         state.ready_for_aside() && session::is_unlocked() && (state.asides.windowed)()
     };
-    let Ok(Some(mode)) = pet.update(cx, |state, _, cx| {
+    let Ok(Some((mode, persona))) = pet.update(cx, |state, _, cx| {
         let mode = state.mode(cx);
         if state.preferences.read(cx).busy || mode == Mode::InvalidConfig || !ready(state) {
             diag!(
@@ -155,7 +155,10 @@ async fn greet(pet: WindowHandle<Pet>, away: Away, cx: &mut AsyncApp) {
             );
             return None;
         }
-        state.asides.reserve(session::uptime()).then_some(mode)
+        state
+            .asides
+            .reserve(session::uptime())
+            .then(|| (mode, state.preferences.read(cx).persona.clone()))
     }) else {
         return;
     };
@@ -167,7 +170,7 @@ async fn greet(pet: WindowHandle<Pet>, away: Away, cx: &mut AsyncApp) {
         };
         lines[fastrand::usize(..lines.len())].into()
     } else {
-        let response = ai::greeting(mode, away, session::local_hour());
+        let response = ai::greeting(mode, away, session::local_hour(), persona);
         // Bound the entire wait, including thread startup and credential access.
         let Some(text) = futures_lite::future::or(
             async {
