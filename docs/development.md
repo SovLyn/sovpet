@@ -76,7 +76,7 @@ cargo test --release --locked --test windows_smoke -- --ignored
 
 ### M3.1 本地文字交互验收
 
-**单屏人工验收通过。** `d96767b`，Windows 11，Debug 内置芽芽。用户在实际桌面确认下列五项通过。混合 DPI [另做专项](#聊天混合-dpi-专项)，本次未测。复测时请关闭云端开关并重启，`--builtin` 只切换皮肤，不关闭云端。
+**单屏人工验收通过。** `d96767b`，Windows 11，Debug 内置芽芽。用户在实际桌面确认下列五项通过。混合 DPI [另做专项](#聊天混合-dpi-专项)，本次未测。复测时请在设置中关闭云端，`--builtin` 只切换皮肤，不关闭云端。
 
 ```sh
 cargo test --locked --bin sovpet local_chat_in_real_windows -- --ignored --nocapture
@@ -91,15 +91,28 @@ cargo run --locked -- --builtin
 - [x] 发送后聊天窗口缩成只显示正文的暗色半透明圆角气泡，不另开窗口、不换前台焦点。此时按 Esc 可收起；再发一条后切到其他应用，气泡也应收起，Esc 不被桌宠拦截。气泡外不影响其他窗口命中。
 - [x] 输入或气泡打开时隐藏、手动 `Win+L` 再解锁，文字窗应被清理；恢复角色或解锁不能重新出现旧草稿、气泡。打开文字窗时从托盘退出，不留孤立窗口。
 
+### 统一设置与密钥
+
+```sh
+cargo test --locked --bin sovpet settings::tests
+cargo test --locked --bin sovpet settings_in_real_windows -- --ignored --nocapture
+```
+
+- **Debug / Release 均通过。** 在临时目录使用合成 Key 和当前 Windows 用户的 DPAPI，检查首次保存、替换、启停、删除、异常配置和损坏密文。文件被占用时替换失败会保留旧密钥；删除失败时已关闭的云端不会重新开启。单元测试中的默认存储不指向个人目录。
+- **实窗测试**需要解锁桌面和 Explorer。只向测试窗口发送模拟点击和按键，检查输入框焦点、输入、退格、Enter 保存；由测试调用窗口动作确认开启、替换和删除，检查切页清空、勿扰同步、记忆快捷入口复用窗口及隐藏关闭。检查本机日志未出现合成密钥和未保存的测试文字。不操作系统剪贴板，不发真实请求。旧版接口联调不算新设置页的真实密钥验证。
+- **升级启动验证**：两种构建分别用独立临时 `LOCALAPPDATA` 和 `--builtin` 启动。只放旧版 `deepseek_enabled = true`，不放密文。检查日志为离线、无请求、正常退出，原配置未被启动过程改写。
+- **用户实测**：在设置中保存新 Key 后，未开启云端时仍返回本地固定回复；单独开启云端后，手动文字聊天正常。该反馈不覆盖图文请求或自动问候。
+- 人工复核请另用空的临时 `LOCALAPPDATA`，只粘贴合成 Key，核对遮罩、切页和失焦清空、取消确认以及日志目录入口。不在聊天里粘贴密钥。启用云端可能触发计费问候，实机调试前先开启勿扰。
+
 ### M3.2 单模型验证
 
 ```sh
 cargo test --locked --bin sovpet ai::tests
-cargo test --locked --bin sovpet platform::credentials
+cargo test --locked --bin sovpet settings::tests
 cargo test --locked --bin sovpet local_chat_in_real_windows -- --ignored --nocapture
 ```
 
-- **本机模拟通过。** 在临时目录验证默认离线、显式启用与非法配置，使用模拟 UTF-16LE 凭据字节。检查实际生成的请求地址、认证头、独立的 `system` 引导与单条 `user` 消息、用量限制；测试专用回环服务验证正常回复、非正文过滤、错误状态、拒绝重定向、无效／超大响应，以及读到半截时取消和超时。超时测试使用缩短的时限。
+- **本机模拟通过。** 在临时目录验证默认离线、显式启用与非法配置，密钥使用合成数据。检查实际生成的请求地址、认证头、独立的 `system` 引导与单条 `user` 消息、用量限制；测试专用回环服务验证正常回复、非正文过滤、错误状态、拒绝重定向、无效／超大响应，以及读到半截时取消和超时。超时测试使用缩短的时限。
 - **Windows 实窗通过。** 上述聊天测试强制本地模式，另向等待视图注入模拟结果。验证同窗长回复、滚动范围、圆角、焦点及 Esc、失焦、重开聊天、隐藏和模拟锁屏关闭请求通道。不会读取真实凭据或调用付费 API，不代替实机观察滚动效果或真锁屏下的联网测试。
 - **真实官方接口基础联调通过。** 用户确认 DeepSeek 单轮聊天正常。该次验收早于内置引导提示词的加入；新提示词已单独检查请求格式，实际语气和长度仍待体验。异常与恢复的本机验证见下节。不要把密钥、聊天正文或完整响应写入测试记录。
 
@@ -109,7 +122,7 @@ cargo test --locked --bin sovpet local_chat_in_real_windows -- --ignored --nocap
 
 ```sh
 cargo test --locked --bin sovpet ai::tests
-cargo test --locked --bin sovpet platform::credentials
+cargo test --locked --bin sovpet settings::tests
 cargo test --locked --bin sovpet local_chat_in_real_windows -- --ignored
 cargo test --locked --bin sovpet loopback_chat_in_real_windows -- --ignored
 ```
@@ -168,7 +181,7 @@ cargo test --locked --bin sovpet return_greetings_in_real_windows -- --ignored
 - **请求**：回环核对仅含内置引导、时长档和四种时段，输出上限 64 tokens。验证真实 5 秒超时、凭据或权限错误、限流、无效正文时静默结束，不重试；关闭问候接收端后可立即手动发送。
 - **窗口**：保留 3 秒等待，模拟前台是否全屏。检查挂起清除等待并暂停计时、仅恢复通知不重启、隐藏再显示不补发、本地和回环问候不抢占聊天、失败仍冷却、开启勿扰断开请求、结果到达前进入全屏或打开输入栏不弹旧问候。6 秒自动关闭由共用的[普通搭话测试](#m34-人格与主动发言)覆盖。
 
-实机待复核（先关闭云端并重启，避免自动计费）：
+实机待复核（先在设置中关闭云端，避免自动计费）：
 
 - [ ] 在本次运行中先锁屏再睡眠，满一小时后唤醒并解锁，确认只问候一次。短暂离开不足 10 分钟不说，重复通知不补发。
 - [ ] 分别检查睡眠、休眠及设备支持的现代待机。只有自动恢复通知不问候；无可靠起点或回归信号时不推测用户已回来。
