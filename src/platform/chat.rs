@@ -36,6 +36,7 @@ pub(crate) enum Kind {
     Composer { rows: usize },
     Preview { rows: usize },
     Aside,
+    Reminder,
     Reply,
     ExpandedReply { rows: usize },
 }
@@ -43,6 +44,10 @@ pub(crate) enum Kind {
 impl Kind {
     pub(crate) fn is_composer(self) -> bool {
         matches!(self, Self::Composer { .. } | Self::Preview { .. })
+    }
+
+    pub(crate) fn passive(self) -> bool {
+        matches!(self, Self::Aside | Self::Reminder)
     }
 
     pub(crate) fn size(self) -> (i32, i32) {
@@ -55,7 +60,7 @@ impl Kind {
                 let (width, height) = Self::Composer { rows }.size();
                 (width, height + PREVIEW_HEIGHT)
             }
-            Self::Aside => (300, 44),
+            Self::Aside | Self::Reminder => (300, 44),
             Self::Reply => (200, 44),
             Self::ExpandedReply { rows } => {
                 (300, 44 + (rows.clamp(1, 5) as i32 - 1) * CHAT_LINE_HEIGHT)
@@ -72,17 +77,17 @@ pub(crate) struct Pane {
 
 impl Pane {
     pub(crate) fn show(self, pet: AnyWindowHandle, cx: &mut AsyncApp) -> Result<()> {
-        debug_assert!(self.kind.is_composer() || self.kind == Kind::Aside);
+        debug_assert!(self.kind.is_composer() || self.kind.passive());
         let native = self.window.update(cx, |_, window, _| hwnd(window))??;
         let mut extended =
             unsafe { GetWindowLongW(native, GWL_EXSTYLE) } as u32 | WS_EX_TOOLWINDOW.0;
-        if self.kind == Kind::Aside {
+        if self.kind.passive() {
             extended |= WS_EX_NOACTIVATE.0;
         }
         set_style(native, GWL_STYLE, WS_POPUP.0)?;
         set_style(native, GWL_EXSTYLE, extended)?;
         unsafe { SetWindowSubclass(native, Some(on_message), 1, 0).ok()? };
-        self.reveal(pet, cx, self.kind != Kind::Aside)
+        self.reveal(pet, cx, !self.kind.passive())
     }
 
     pub(crate) fn reveal(self, pet: AnyWindowHandle, cx: &mut AsyncApp, focus: bool) -> Result<()> {

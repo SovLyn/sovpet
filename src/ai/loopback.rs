@@ -56,7 +56,7 @@ pub(crate) fn accept(listener: &TcpListener, expected: &str) -> anyhow::Result<T
     anyhow::ensure!(
         data["messages"]
             == json!([
-                {"role": "system", "content": system_prompt(&Persona::default(), TEXT_RULES)},
+                {"role": "system", "content": tools::prompt(&Persona::default(), TEXT_RULES)},
                 {"role": "user", "content": expected},
             ])
     );

@@ -342,40 +342,43 @@ impl Panel {
                         ),
                 );
         }
-        root =
-            root.child(
-                row()
-                    .child(
-                        button(("toggle", 0), if on { "关闭记忆" } else { "开启记忆" }).on_click(
-                            cx.listener(move |s, _, _, cx| {
-                                if on {
-                                    s.apply(Change::Enable(false), cx)
-                                } else {
-                                    s.ask(Confirm::Enable, cx)
-                                }
-                            }),
-                        ),
+        root = root.child(
+            row()
+                .child(
+                    button(("toggle", 0), if on { "关闭记忆" } else { "开启记忆" }).on_click(
+                        cx.listener(move |s, _, _, cx| {
+                            if on {
+                                s.apply(Change::Enable(false), cx)
+                            } else {
+                                s.ask(Confirm::Enable, cx)
+                            }
+                        }),
+                    ),
+                )
+                .child(
+                    button(("new", 0), "新对话").on_click(cx.listener(|s, _, _, cx| {
+                        let _ = s
+                            .pet
+                            .update(cx, |pet, _, cx| pet.new_conversation(s.pet, cx));
+                    })),
+                )
+                .when(count > 0, |bar| {
+                    bar.child(
+                        button(("export", 0), "导出")
+                            .on_click(cx.listener(|s, _, _, cx| s.ask(Confirm::Export, cx))),
                     )
-                    .child(button(("new", 0), "新对话").on_click(
-                        cx.listener(|s, _, _, cx| s.journal.update(cx, |j, cx| j.reset(cx))),
-                    ))
-                    .when(count > 0, |bar| {
-                        bar.child(
-                            button(("export", 0), "导出")
-                                .on_click(cx.listener(|s, _, _, cx| s.ask(Confirm::Export, cx))),
-                        )
-                        .child(
-                            button(("clear", 0), "清空")
-                                .on_click(cx.listener(|s, _, _, cx| s.ask(Confirm::Clear, cx))),
-                        )
-                    }),
-            );
+                    .child(
+                        button(("clear", 0), "清空")
+                            .on_click(cx.listener(|s, _, _, cx| s.ask(Confirm::Clear, cx))),
+                    )
+                }),
+        );
         if !state.status.is_empty() {
             root = root.child(note(state.status.clone()));
         }
         if count == 0 {
             return root.child(note(
-                "还没有长期记忆。新对话只重置当前上下文，不会删除长期记忆。",
+                "还没有长期记忆。新对话会清除当前上下文和待提醒事项，不删除长期记忆。",
             ));
         }
         if count == memory::LIMIT {

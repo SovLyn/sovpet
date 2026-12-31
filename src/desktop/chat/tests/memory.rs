@@ -19,6 +19,18 @@ use std::net::{TcpListener, TcpStream};
 #[test]
 #[ignore = "requires an unlocked Windows desktop and Explorer tray"]
 fn memory_in_real_windows() {
+    run_loopback(exercise);
+}
+
+#[test]
+#[ignore = "requires an unlocked Windows desktop and Explorer tray"]
+fn reminders_in_real_windows() {
+    run_loopback(exercise_reminders);
+}
+
+fn run_loopback(
+    check: impl AsyncFnOnce(WindowHandle<Pet>, &TcpListener, &mut AsyncApp) -> Result<()> + 'static,
+) {
     let dir = tempfile::tempdir().unwrap();
     let store = Store::test(dir.path());
     let server = loopback::listen();
@@ -33,7 +45,7 @@ fn memory_in_real_windows() {
             .find_map(|w| w.downcast::<Pet>())
             .unwrap();
         cx.spawn(async move |cx| {
-            outcome.replace(Some(exercise(pet, &server, cx).await));
+            outcome.replace(Some(check(pet, &server, cx).await));
             let _ = pet.update(cx, |_, window, _| window.remove_window());
         })
         .detach();
@@ -135,6 +147,116 @@ async fn wait_reply(pet: WindowHandle<Pet>, text: &str, cx: &mut AsyncApp) -> Re
             .unwrap_or(false)
     })
     .await
+}
+
+async fn schedule(
+    pet: WindowHandle<Pet>,
+    server: &TcpListener,
+    cx: &mut AsyncApp,
+    seconds: u64,
+    expected: &str,
+) -> Result<()> {
+    let (stream, request) = send(pet, server, &format!("{seconds} 秒后提醒我喝水"), cx).await?;
+    ensure!(request["tools"][1]["function"]["name"] == "set_reminder");
+    let args = json!({"delay_seconds":seconds,"message":"喝水"});
+    let body = json!({"choices":[{"finish_reason":"tool_calls","message":{"content":null,"tool_calls":[{
+        "id":"call_1", "type":"function", "function":{"name":"set_reminder","arguments":args.to_string()}
+    }]}}]});
+    loopback::respond(stream, 200, &body.to_string())?;
+    wait_reply(pet, expected, cx).await?;
+    ensure!(pet.read_with(cx, |p, _| p.reminder.is_some())?);
+    Ok(())
+}
+
+async fn exercise_reminders(
+    pet: WindowHandle<Pet>,
+    server: &TcpListener,
+    cx: &mut AsyncApp,
+) -> Result<()> {
+    let ready = |cx: &AsyncApp| {
+        pet.read_with(cx, |p, cx| {
+            p.motion.visible && p.motion.unlocked && !p.journal.read(cx).busy
+        })
+        .unwrap_or(false)
+    };
+    wait_for(cx, "ready", |cx| ready(cx)).await?;
+    let pending = |cx: &AsyncApp| {
+        pet.read_with(cx, |p, _| p.reminder.is_some())
+            .unwrap_or(false)
+    };
+    let shown = |cx: &AsyncApp| {
+        pet.read_with(cx, |p, _| {
+            p.pane.is_some_and(|pane| pane.kind == Kind::Reminder)
+        })
+        .unwrap_or(false)
+    };
+    pet.read_with(cx, |p, _| p.tray.set_quiet(true))?;
+    let short = "已设提醒：1 秒后喝水。";
+    schedule(pet, server, cx, 1, short).await?;
+    // Leaving the confirmation open must not block delivery. No new cloud turn.
+    wait_for(cx, "reminder instead of confirmation", |cx| shown(cx)).await?;
+    ensure!(!pending(cx));
+    let bubble = pet.read_with(cx, |p, _| p.pane.unwrap().window)?;
+    ensure!(bubble.update(cx, |_, w, cx| {
+        !w.is_window_active()
+            && w.root::<Aside>()
+                .flatten()
+                .is_some_and(|r| r.read(cx).0.as_ref() == "提醒：喝水")
+    })?);
+    schedule(pet, server, cx, 1, short).await?;
+    desktop::set_pet_visible(pet, cx, false)?;
+    Timer::after(Duration::from_millis(1100)).await;
+    ensure!(pending(cx) && !shown(cx));
+    desktop::set_pet_visible(pet, cx, true)?;
+    wait_for(cx, "overdue after restore", |cx| shown(cx)).await?;
+    ensure!(!pending(cx));
+    schedule(pet, server, cx, 1, short).await?;
+    let hwnd = native(pet.into(), cx)?;
+    let session = |event: u32| unsafe {
+        SendMessageW(
+            hwnd,
+            WM_WTSSESSION_CHANGE,
+            Some(WPARAM(event as usize)),
+            None,
+        );
+    };
+    session(WTS_SESSION_LOCK);
+    wait_for(cx, "locked", |cx| !ready(cx)).await?;
+    Timer::after(Duration::from_millis(1100)).await;
+    ensure!(pending(cx) && !shown(cx));
+    session(WTS_SESSION_UNLOCK);
+    wait_for(cx, "overdue after unlock", |cx| shown(cx)).await?;
+    ensure!(!pending(cx));
+    schedule(pet, server, cx, 1, short).await?;
+    open(pet, cx)?;
+    Timer::after(Duration::from_millis(1100)).await;
+    ensure!(
+        pending(cx)
+            && pet.read_with(cx, |p, _| p
+                .pane
+                .is_some_and(|pane| pane.kind.is_composer()))?
+    );
+    pet.update(cx, |p, _, cx| p.dismiss_chat(cx))?;
+    wait_for(cx, "after composer closes", |cx| shown(cx)).await?;
+    let long = "已设提醒：5 分钟后喝水。";
+    schedule(pet, server, cx, 300, long).await?;
+    schedule(
+        pet,
+        server,
+        cx,
+        1,
+        "已有一个提醒。请先在托盘取消，再设新的。",
+    )
+    .await?;
+    command(pet, cx, Command::CancelReminder)?;
+    wait_for(cx, "tray cancellation", |cx| !pending(cx)).await?;
+    schedule(pet, server, cx, 1, short).await?;
+    command(pet, cx, Command::NewConversation)?;
+    wait_for(cx, "new chat cancels timer", |cx| !pending(cx)).await?;
+    Timer::after(Duration::from_millis(1100)).await;
+    ensure!(!shown(cx));
+    ensure!(server.accept().unwrap_err().kind() == std::io::ErrorKind::WouldBlock);
+    Ok(())
 }
 
 fn last(body: &Value) -> Value {

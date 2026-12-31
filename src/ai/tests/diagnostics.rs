@@ -70,7 +70,7 @@ fn isolated_profile_and_redaction() {
     let (stream, data) = loopback::accept_request(&listener).unwrap();
     assert_eq!(
         data["messages"][0]["content"],
-        system_prompt(&persona, TEXT_RULES)
+        tools::prompt(&persona, TEXT_RULES)
     );
     let body = json!({"choices":[{"message":{"content":"Authorization: Bearer KeyCanary"},"finish_reason":"不应复制结束原因"}]});
     loopback::respond(stream, 200, &body.to_string()).unwrap();

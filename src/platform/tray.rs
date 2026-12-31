@@ -16,6 +16,7 @@ pub enum Command {
     Toggle,
     Chat { restore: bool },
     NewConversation,
+    CancelReminder,
     Settings,
     Memory,
     QuietChanged,
@@ -26,6 +27,7 @@ pub struct Tray {
     // Dropping the last icon handle removes it from the notification area.
     _icon: TrayIcon,
     quiet: CheckMenuItem,
+    cancel_reminder: MenuItem,
     commands: Sender<Command>,
 }
 
@@ -35,6 +37,7 @@ impl Tray {
         let icon = Icon::from_rgba(thumbnail.into_raw(), 32, 32)?;
         let chat = MenuItem::with_id("chat", "聊一聊", true, None);
         let new_conversation = MenuItem::with_id("new", "新对话", true, None);
+        let cancel_reminder = MenuItem::with_id("cancel-reminder", "取消提醒", false, None);
         let memory = MenuItem::with_id("memory", "记忆…", true, None);
         let settings = MenuItem::with_id("settings", "设置…", true, None);
         let toggle = MenuItem::with_id("toggle", "显示 / 隐藏", true, None);
@@ -43,6 +46,7 @@ impl Tray {
         let menu = Menu::with_items(&[
             &chat,
             &new_conversation,
+            &cancel_reminder,
             &memory,
             &settings,
             &toggle,
@@ -64,6 +68,7 @@ impl Tray {
             let command = match event.id.as_ref() {
                 "chat" => Command::Chat { restore: true },
                 "new" => Command::NewConversation,
+                "cancel-reminder" => Command::CancelReminder,
                 "memory" => Command::Memory,
                 "settings" => Command::Settings,
                 "toggle" => Command::Toggle,
@@ -88,10 +93,15 @@ impl Tray {
             Self {
                 _icon: icon,
                 quiet,
+                cancel_reminder,
                 commands,
             },
             events,
         ))
+    }
+
+    pub(crate) fn reminder_pending(&self, pending: bool) {
+        self.cancel_reminder.set_enabled(pending);
     }
 
     pub fn quiet(&self) -> bool {

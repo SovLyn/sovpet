@@ -12,6 +12,7 @@ mod journal;
 #[cfg(test)]
 mod manual_lock;
 mod motion;
+mod reminder;
 mod settings_panel;
 
 use std::sync::Arc;
@@ -72,6 +73,7 @@ struct Pet {
     timer: Option<Task<()>>,
     absence: absence::Absence,
     asides: aside::Asides,
+    reminder: Option<reminder::Pending>,
     preferences: gpui::Entity<settings_panel::Preferences>,
     journal: gpui::Entity<journal::Journal>,
     settings_panel: Option<WindowHandle<settings_panel::Panel>>,
@@ -123,6 +125,7 @@ impl Pet {
         let Some(press) = self.press.take() else {
             return;
         };
+        self.sync_reminder(cx);
         if self.motion.pose == Pose::Dragging {
             diag!(Debug, "pet.drag_end", dropped = release.is_some());
             // A completed drop blinks once. Cancellation just resets the pose.
@@ -145,6 +148,13 @@ impl Pet {
                 .window
                 .update(cx, |_, window, _| window.remove_window());
         }
+    }
+
+    fn new_conversation(&mut self, handle: WindowHandle<Self>, cx: &mut Context<Self>) {
+        self.cancel_reminder();
+        self.dismiss_chat(cx);
+        self.journal.update(cx, |journal, cx| journal.reset(cx));
+        self.sync_asides(handle, cx);
     }
 
     fn mode(&self, cx: &App) -> Mode {
@@ -324,6 +334,7 @@ fn open_with_store(
         timer: None,
         absence: absence::Absence::default(),
         asides: aside::Asides::default(),
+        reminder: None,
         pane: None,
         picker: None,
     };
@@ -434,6 +445,7 @@ fn open_with_store(
                     Command::Memory => "memory",
                     Command::Settings => "settings",
                     Command::NewConversation => "new_conversation",
+                    Command::CancelReminder => "cancel_reminder",
                     Command::Chat { restore: true } => "chat_tray",
                     Command::Chat { restore: false } => "chat_pet",
                 },
@@ -444,6 +456,7 @@ fn open_with_store(
                 Command::Quit => {
                     let _ = handle.update(cx, |pet, window, cx| {
                         pet.asides = aside::Asides::default();
+                        pet.cancel_reminder();
                         pet.close_settings(cx);
                         pet.dismiss_chat(cx);
                         window.remove_window();
@@ -471,12 +484,11 @@ fn open_with_store(
                     }
                     continue;
                 }
-                Command::NewConversation => {
+                Command::NewConversation | Command::CancelReminder => {
                     if unlocked {
-                        let _ = handle.update(cx, |pet, _, cx| {
-                            pet.dismiss_chat(cx);
-                            pet.journal.update(cx, |journal, cx| journal.reset(cx));
-                            pet.sync_asides(handle, cx);
+                        let _ = handle.update(cx, |pet, _, cx| match command {
+                            Command::NewConversation => pet.new_conversation(handle, cx),
+                            _ => pet.cancel_reminder(),
                         });
                     }
                     continue;

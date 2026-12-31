@@ -35,6 +35,7 @@ impl Trace {
             id = self.id,
             finish = match data["choices"][0]["finish_reason"].as_str() {
                 Some("stop") => "stop",
+                Some("tool_calls") => "tool_calls",
                 Some("length") => "length",
                 Some("content_filter") => "content_filter",
                 Some(_) => "other",

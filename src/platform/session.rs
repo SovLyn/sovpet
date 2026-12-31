@@ -56,6 +56,16 @@ pub(crate) fn local_hour() -> u16 {
     unsafe { GetLocalTime().wHour }
 }
 
+pub(crate) fn local_datetime() -> String {
+    // Read once so date, weekday and time agree across midnight. No zone or location.
+    let t = unsafe { GetLocalTime() };
+    let day = ["日", "一", "二", "三", "四", "五", "六"][t.wDayOfWeek as usize];
+    format!(
+        "{:04}-{:02}-{:02} 星期{day} {:02}:{:02}:{:02}",
+        t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond
+    )
+}
+
 pub(crate) fn is_unlocked() -> bool {
     let mut data = PWSTR::null();
     let mut bytes = 0;

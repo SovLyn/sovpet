@@ -2,6 +2,7 @@
 // Rights-Reserved: TDM reserved under EU 2019/790 Art. 4(3), subject to LICENSE
 
 mod diagnostics;
+mod tool_calls;
 
 use std::{io::Write, net::TcpStream, thread, time::Instant};
 
@@ -62,8 +63,9 @@ fn one_bounded_non_thinking_turn_with_sensitive_auth() {
         json!({
             "model": "deepseek-flash", "stream": false, "thinking": {"type": "disabled"},
             "max_tokens": 256,
+            "tools": tools::definitions(),
             "messages": [
-                {"role": "system", "content": system_prompt(&Persona::default(), TEXT_RULES)},
+                {"role": "system", "content": tools::prompt(&Persona::default(), TEXT_RULES)},
                 {"role": "user", "content": message},
             ],
         })
@@ -377,7 +379,8 @@ fn exchange_with(
     let server = thread::spawn(move || {
         serve(loopback::accept(&listener, "本机测试").unwrap(), cancel);
     });
-    let result = execute(&tx, client, request, timeout, &mut Trace::start("test"));
+    let result =
+        execute(&tx, client, request, timeout, &mut Trace::start("test")).and_then(choice_text);
     server.join().unwrap();
     result
 }

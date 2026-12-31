@@ -16,6 +16,7 @@ pub(crate) struct Answer {
     pub request_id: u64,
     pub text: String,
     pub remembered: Option<Remembered>,
+    pub reminder: Option<Reminder>,
 }
 
 pub(crate) struct Remembered {
@@ -30,6 +31,7 @@ impl From<String> for Answer {
             request_id: 0,
             text,
             remembered: None,
+            reminder: None,
         }
     }
 }
@@ -69,23 +71,17 @@ pub(crate) fn send(
             if png.is_none() {
                 crate::diagnostics::dialogue(id, "user", &text);
             }
-            let response = run(tx, trace, || {
-                prepare(mode, |client, key| match &context {
-                    Some(ctx) => build(client, key, &text, ctx, &persona),
-                    None => build_request(client, key, &text, png.as_deref(), &persona),
-                })
+            let answer = manual(tx, trace, |trace| {
+                turn(
+                    tx,
+                    trace,
+                    mode,
+                    text,
+                    png.as_deref(),
+                    context.as_ref(),
+                    &persona,
+                )
             });
-            let answer = match (response, &context) {
-                // Another process may have changed or deleted a fact while HTTP was pending.
-                (Ok(_), Some(ctx)) if !ctx.store.current(ctx.revision) => Err(STALE),
-                (Ok(raw), Some(ctx)) => decode(&raw, text, ctx.revision, id),
-                (Ok(reply), None) => Ok(Answer {
-                    request_id: id,
-                    text: reply,
-                    remembered: None,
-                }),
-                (Err(error), _) => Err(error),
-            };
             #[cfg(debug_assertions)]
             if png.is_none()
                 && let Ok(answer) = &answer
@@ -115,35 +111,99 @@ pub(crate) fn send(
         |id, error| {
             Some(Answer {
                 request_id: id,
-                text: error.into(),
-                remembered: None,
+                ..String::from(error).into()
             })
         },
     )
 }
 
-fn build(
+fn turn(
+    tx: &Sender<Answer>,
+    trace: &mut Trace,
+    mode: Mode,
+    text: String,
+    png: Option<&[u8]>,
+    context: Option<&Context>,
+    persona: &Persona,
+) -> Result<Answer, &'static str> {
+    // Both exchanges share cancellation, deadline and single-flight guard.
+    // Recheck cloud consent and memory revision before sending the clock result.
+    let mut request = |clock_id: Option<&str>| {
+        if tx.is_closed() {
+            return Err(CANCELLED);
+        }
+        let (client, request) = prepare(mode, |client, key| {
+            if context.is_none() && clock_id.is_none() {
+                build_request(client, key, &text, png, persona)
+            } else {
+                build(client, key, &text, context, persona, clock_id)
+            }
+        })?;
+        let remaining = TIMEOUT.saturating_sub(trace.started.elapsed());
+        let choice = execute(tx, client, request, remaining, trace)?;
+        if context.is_some_and(|ctx| !ctx.store.current(ctx.revision)) {
+            return Err(STALE);
+        }
+        Ok(choice)
+    };
+    let mut choice = request(None)?;
+    if png.is_none() && tools::has_calls(&choice) {
+        match tools::parse(&choice, &text)? {
+            tools::Call::Clock(id) => choice = request(Some(id))?,
+            tools::Call::Remind(reminder) => {
+                return Ok(Answer {
+                    request_id: trace.id,
+                    text: reminder.confirmation(),
+                    reminder: Some(reminder),
+                    remembered: context.map(|ctx| Remembered {
+                        input: text,
+                        revision: ctx.revision,
+                        candidates: vec![],
+                    }),
+                });
+            }
+        }
+    }
+    let raw = choice_text(choice)?;
+    let missed = png.is_none() && tools::reminder_request(&text);
+    let mut answer = match context {
+        Some(ctx) => decode(&raw, text, ctx.revision, trace.id)?,
+        None => Answer {
+            request_id: trace.id,
+            ..raw.into()
+        },
+    };
+    // A model's conversational promise is not a scheduled reminder.
+    if missed {
+        answer.text.push_str("\n（本次未设置提醒）");
+    }
+    Ok(answer)
+}
+
+pub(super) fn build(
     client: &Client,
     key: &str,
     input: &str,
-    ctx: &Context,
+    context: Option<&Context>,
     persona: &Persona,
+    clock_id: Option<&str>,
 ) -> Result<Request, &'static str> {
     if input.trim().is_empty() || input.chars().count() > INPUT_LIMIT {
         return Err("请发送 1 至 2000 字的文字。");
     }
-    if !ctx.store.current(ctx.revision) {
+    if context.is_some_and(|ctx| !ctx.store.current(ctx.revision)) {
         return Err(STALE);
     }
-    let prompt = system_prompt(persona, MEMORY_RULES);
-    let mut messages = vec![Message {
-        role: "system",
-        content: Content::Text(&prompt),
-    }];
-    let past: Vec<_> = ctx
-        .history
-        .turns()
-        .iter()
+    let rules = if context.is_some() {
+        MEMORY_RULES
+    } else {
+        TEXT_RULES
+    };
+    let prompt = tools::prompt(persona, rules);
+    let mut messages = vec![Message::System { content: &prompt }];
+    let past: Vec<_> = context
+        .into_iter()
+        .flat_map(|ctx| ctx.history.turns())
         .map(|(user, reply)| {
             // Match the JSON output protocol without replaying old candidates.
             (
@@ -153,27 +213,29 @@ fn build(
         })
         .collect();
     for (user, reply) in &past {
-        messages.push(Message {
-            role: "user",
+        messages.push(Message::User {
             content: Content::Text(user),
         });
-        messages.push(Message {
-            role: "assistant",
-            content: Content::Text(reply),
+        messages.push(Message::Assistant {
+            content: Some(reply),
+            tool_calls: None,
         });
     }
-    let last = json!({"facts": ctx.facts, "input": input}).to_string();
-    messages.push(Message {
-        role: "user",
-        content: Content::Text(&last),
+    let last = context.map(|ctx| json!({"facts":ctx.facts,"input":input}).to_string());
+    messages.push(Message::User {
+        content: Content::Text(last.as_deref().unwrap_or(input)),
     });
+    if let Some(id) = clock_id {
+        messages.extend(tools::clock_messages(id));
+    }
     encode(
         client,
         key,
         messages,
-        512,
+        if context.is_some() { 512 } else { 256 },
         2048,
-        Some(json!({"type":"json_object"})),
+        context.map(|_| json!({"type":"json_object"})),
+        clock_id.is_none().then(tools::definitions),
     )
 }
 
@@ -206,6 +268,7 @@ fn decode(raw: &str, input: String, revision: i64, id: u64) -> Result<Answer, &'
     Ok(Answer {
         request_id: id,
         text,
+        reminder: None,
         remembered: Some(Remembered {
             input,
             revision,

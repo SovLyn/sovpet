@@ -264,12 +264,13 @@ fn finish(
     Ok(())
 }
 
-pub(super) fn show_aside(
+pub(super) fn show_passive(
     pet: WindowHandle<Pet>,
+    kind: Kind,
     text: SharedString,
     cx: &mut AsyncApp,
 ) -> Result<AnyWindowHandle> {
-    let kind = Kind::Aside;
+    debug_assert!(kind.passive());
     let window = cx
         .update(|cx| cx.open_window(options(kind, cx), |_, cx| cx.new(|_| Aside(text))))??
         .into();
@@ -301,10 +302,10 @@ fn options(kind: Kind, cx: &App) -> WindowOptions {
         )),
         titlebar: Some(TitlebarOptions {
             title: Some(
-                if kind == Kind::Aside {
-                    "Sovpet · 搭话"
-                } else {
-                    "Sovpet · 聊一聊"
+                match kind {
+                    Kind::Aside => "Sovpet · 搭话",
+                    Kind::Reminder => "Sovpet · 提醒",
+                    _ => "Sovpet · 聊一聊",
                 }
                 .into(),
             ),
@@ -360,11 +361,15 @@ impl Reply {
         // Dropping the view cancels this task and closes the sole receiver.
         // A result already queued on the UI loop can only update its own view.
         self.pending = Some(cx.spawn(async move |this, cx| {
-            let answer = response.recv().await.map(Into::into).unwrap_or_else(|_| {
+            let mut answer = response.recv().await.map(Into::into).unwrap_or_else(|_| {
                 diag!(Warn, "reply.channel_closed");
                 String::from("暂时无法发送。").into()
             });
             let Ok(true) = pet.read_with(cx, |pet, _| {
+                if answer.reminder.is_some() && pet.reminder.is_some() {
+                    answer.reminder = None;
+                    answer.text = "已有一个提醒。请先在托盘取消，再设新的。".into();
+                }
                 pet.motion.visible
                     && pet.motion.unlocked
                     && pet
@@ -394,14 +399,19 @@ impl Reply {
             );
             // A cancelled, replaced or stale pane must not append a turn or
             // resurrect a fact. Only a successfully displayed answer gets here.
-            if let Some(turn) = answer.remembered {
-                let _ = pet.update(cx, |pet, _, cx| {
-                    if pet.pane.is_some_and(|p| p.window == source) {
-                        pet.journal
-                            .update(cx, |state, cx| state.complete(turn, answer.text, cx));
-                    }
-                });
-            }
+            let _ = pet.update(cx, |state, _, cx| {
+                if state.pane.is_none_or(|p| p.window != source) {
+                    return;
+                }
+                if let Some(reminder) = answer.reminder {
+                    state.arm_reminder(pet, source, reminder, cx);
+                }
+                if let Some(turn) = answer.remembered {
+                    state
+                        .journal
+                        .update(cx, |journal, cx| journal.complete(turn, answer.text, cx));
+                }
+            });
             if let Err(error) = resize(pet, source, kind, cx) {
                 diag!(
                     Warn,

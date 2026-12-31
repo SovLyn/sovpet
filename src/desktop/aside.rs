@@ -98,6 +98,7 @@ impl Pet {
     }
 
     pub(super) fn sync_asides(&mut self, handle: WindowHandle<Pet>, cx: &mut Context<Self>) {
+        self.sync_reminder(cx);
         if !self.asides_enabled() || self.pane.is_some_and(|p| p.kind != Kind::Aside) {
             // A manual conversation cancels the whole interval. Its window-close
             // notification starts a fresh one, even after Esc.
@@ -194,7 +195,7 @@ async fn greet(pet: WindowHandle<Pet>, away: Away, cx: &mut AsyncApp) {
 }
 
 async fn display(pet: WindowHandle<Pet>, text: SharedString, cx: &mut AsyncApp) -> bool {
-    match chat::show_aside(pet, text, cx) {
+    match chat::show_passive(pet, Kind::Aside, text, cx) {
         Ok(source) => {
             diag!(Debug, "aside.shown");
             Timer::after(DISPLAY).await;
