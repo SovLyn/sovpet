@@ -1,7 +1,16 @@
 // SPDX-License-Identifier: LicenseRef-MITNC-1.1
 // Rights-Reserved: TDM reserved under EU 2019/790 Art. 4(3), subject to LICENSE
 
-//! A normal, explicitly opened GPUI window. No model access or I/O in render.
+//! One settings window, including the original memory manager.
+
+mod model;
+mod pages;
+#[cfg(test)]
+mod tests;
+
+use model::KeyEditor;
+pub(super) use model::Preferences;
+use pages::Page;
 
 use anyhow::Result;
 use gpui::{
@@ -16,11 +25,18 @@ use super::{
 };
 use crate::memory::{self, Change, Fact};
 
-pub(super) fn open(pet: WindowHandle<Pet>, cx: &mut AsyncApp) -> Result<()> {
-    let (existing, journal) = pet.read_with(cx, |p, _| (p.memory_panel, p.journal.clone()))?;
+pub(super) fn open(pet: WindowHandle<Pet>, memory: bool, cx: &mut AsyncApp) -> Result<()> {
+    let (existing, journal, preferences) = pet.read_with(cx, |p, _| {
+        (p.settings_panel, p.journal.clone(), p.preferences.clone())
+    })?;
     if let Some(window) = existing
         && window
-            .update(cx, |_, w, _| crate::platform::focus_panel(w))
+            .update(cx, |panel, w, cx| {
+                if memory {
+                    panel.switch(Page::Memory, cx);
+                }
+                crate::platform::focus_panel(w);
+            })
             .is_ok()
     {
         return Ok(());
@@ -32,18 +48,32 @@ pub(super) fn open(pet: WindowHandle<Pet>, cx: &mut AsyncApp) -> Result<()> {
     let panel = cx.update(|cx| {
         let options = WindowOptions {
             titlebar: Some(TitlebarOptions {
-                title: Some("Sovpet · 记忆".into()),
+                title: Some("Sovpet · 设置".into()),
                 ..Default::default()
             }),
-            window_bounds: Some(WindowBounds::centered(size(px(528.), px(568.)), cx)),
-            window_min_size: Some(size(px(458.), px(376.))),
+            window_bounds: Some(WindowBounds::centered(size(px(636.), px(570.)), cx)),
+            window_min_size: Some(size(px(548.), px(444.))),
             ..Default::default()
         };
-        cx.open_window(options, |_, cx| {
-            cx.new(|cx| {
+        cx.open_window(options, |window, cx| {
+            cx.new(|cx: &mut Context<Panel>| {
                 cx.observe(&journal, |_, _, cx| cx.notify()).detach();
-                journal.update(cx, |j, cx| j.apply(Change::Read, cx));
+                cx.observe(&preferences, |_, _, cx| cx.notify()).detach();
+                cx.observe_window_activation(window, |panel, w, cx| {
+                    if !w.is_window_active() {
+                        panel.key.reset();
+                        cx.notify();
+                    }
+                })
+                .detach();
+                if memory {
+                    journal.update(cx, |j, cx| j.apply(Change::Read, cx));
+                }
                 Panel {
+                    pet,
+                    preferences,
+                    page: if memory { Page::Memory } else { Page::Model },
+                    key: KeyEditor::new(cx),
                     journal,
                     editor: None,
                     confirm: None,
@@ -53,13 +83,17 @@ pub(super) fn open(pet: WindowHandle<Pet>, cx: &mut AsyncApp) -> Result<()> {
         })
     })??;
     pet.update(cx, |p, _, cx| {
-        diag!(Debug, "memory.panel_open");
-        p.memory_panel = Some(panel);
+        diag!(Debug, "settings.open", memory = memory);
+        p.settings_panel = Some(panel);
         p.sync_asides(pet, cx);
     })
 }
 
 pub(super) struct Panel {
+    pet: WindowHandle<Pet>,
+    preferences: Entity<Preferences>,
+    page: Page,
+    key: KeyEditor,
     journal: Entity<Journal>,
     editor: Option<Editor>,
     confirm: Option<Confirm>,
@@ -183,7 +217,7 @@ impl Panel {
         self.apply(Change::Edit(editor.topic.clone(), text), cx);
     }
 
-    fn card(&self, i: usize, fact: &Fact, cx: &mut Context<Self>) -> gpui::Div {
+    fn card(&self, i: usize, fact: &Fact, cx: &Context<Self>) -> gpui::Div {
         let topic = fact.topic.clone();
         let text = fact.text.clone();
         let delete = topic.clone();
@@ -232,8 +266,8 @@ impl Panel {
     }
 }
 
-impl Render for Panel {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+impl Panel {
+    fn memory_page(&self, cx: &Context<Self>) -> gpui::Div {
         let state = self.journal.read(cx);
         let on = state.enabled();
         let count = state.book.facts.len();
@@ -241,6 +275,7 @@ impl Render for Panel {
         let info = "开启后，仅手动纯文字聊天会向 DeepSeek 附带最近 6 轮（共 4,000 字内）和最多 5 条相关记忆，可能增加费用。每轮最多提取 2 条，本机明文保存。项目 90 天未更新过期，其余保留至删除。";
         let mut root = div()
             .size_full()
+            .min_h(px(0.))
             .bg(rgb(0x172025))
             .text_color(rgb(0xf3f7f6))
             .text_size(px(15.))

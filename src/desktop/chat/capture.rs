@@ -18,11 +18,11 @@ use crate::{
     },
 };
 
-fn current(pet: &Pet, source: WindowHandle<Composer>) -> Option<Pane> {
+fn current(pet: &Pet, source: WindowHandle<Composer>, cx: &gpui::App) -> Option<Pane> {
     pet.pane.filter(|pane| {
         pane.window == source.into()
             && pane.kind.is_composer()
-            && pet.mode == Mode::DeepSeek
+            && pet.mode(cx) == Mode::DeepSeek
             && pet.motion.visible
             && pet.motion.unlocked
     })
@@ -32,7 +32,10 @@ pub(super) async fn run(pet: WindowHandle<Pet>, source: WindowHandle<Composer>, 
     // Never reach the real selector from a loopback test, including on a machine
     // with a real account configured. Use distinct pixels to detect stale retakes.
     #[cfg(test)]
-    if matches!(pet.read_with(cx, |pet, _| pet.mode), Ok(Mode::Loopback(_))) {
+    if matches!(
+        pet.read_with(cx, |pet, cx| pet.mode(cx)),
+        Ok(Mode::Loopback(_))
+    ) {
         use std::sync::atomic::{AtomicU8, Ordering};
         static INDEX: AtomicU8 = AtomicU8::new(1);
         let red = INDEX.fetch_add(1, Ordering::Relaxed);
@@ -44,8 +47,8 @@ pub(super) async fn run(pet: WindowHandle<Pet>, source: WindowHandle<Composer>, 
         .update(cx, |_, window, _| platform::chat::is_foreground(window))
         .unwrap_or(false)
         || !pet
-            .read_with(cx, |pet, _| {
-                current(pet, source).is_some() && pet.picker.is_none()
+            .read_with(cx, |pet, cx| {
+                current(pet, source, cx).is_some() && pet.picker.is_none()
             })
             .unwrap_or(false)
     {
@@ -61,7 +64,7 @@ pub(super) async fn run(pet: WindowHandle<Pet>, source: WindowHandle<Composer>, 
         }
         let picker = pet.picker.take();
         pet.reset_motion(cx);
-        Some((pet.motion.visible, current(pet, source), picker))
+        Some((pet.motion.visible, current(pet, source, cx), picker))
     }) else {
         return;
     };

@@ -416,7 +416,7 @@ fn worker_recovers_only_on_a_new_send() {
     let missing = spawn_request(move || loopback::prepare_local(port, "未发送", None, None));
     assert_eq!(
         missing.recv_blocking().unwrap(),
-        "请检查 Windows 凭据 Sovpet/DeepSeek。"
+        "无法读取 API Key，请到「设置 → 模型与密钥」重新保存。"
     );
     no_request();
 

@@ -29,9 +29,12 @@ const REPLY_PADDING: f32 = 14.;
 pub(super) fn open(pet: WindowHandle<Pet>, cx: &mut AsyncApp) -> Result<()> {
     let (available, current, mode, with_memory) = pet.read_with(cx, |pet, cx| {
         (
-            pet.motion.visible && pet.motion.unlocked && pet.picker.is_none(),
+            pet.motion.visible
+                && pet.motion.unlocked
+                && pet.picker.is_none()
+                && !pet.preferences.read(cx).busy,
             pet.pane,
-            pet.mode,
+            pet.mode(cx),
             pet.journal.read(cx).enabled(),
         )
     })?;
@@ -47,7 +50,7 @@ pub(super) fn open(pet: WindowHandle<Pet>, cx: &mut AsyncApp) -> Result<()> {
         return Ok(());
     }
     pet.update(cx, |pet, _, cx| {
-        pet.close_memory_panel(cx);
+        pet.close_settings(cx);
         pet.dismiss_aside(cx);
         pet.dismiss_chat(cx);
     })?;
@@ -187,7 +190,7 @@ fn finish(
             pet.dismiss_chat(cx);
             return None;
         };
-        Some((pane, pet.mode, message, pet.journal.clone()))
+        Some((pane, pet.mode(cx), message, pet.journal.clone()))
     }) else {
         return Ok(());
     };

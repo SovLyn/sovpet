@@ -11,7 +11,7 @@ use trace::Trace;
 use std::{
     fs::File,
     io::{ErrorKind, Read},
-    path::{Path, PathBuf},
+    path::Path,
     sync::Mutex,
     time::{Duration, Instant},
 };
@@ -68,16 +68,10 @@ struct Config {
 
 impl Mode {
     pub(crate) fn load() -> Self {
-        let Some(root) = std::env::var_os("LOCALAPPDATA").map(PathBuf::from) else {
-            return Self::Local;
-        };
-        if !root.is_absolute() {
-            return Self::Local;
-        }
-        Self::from_file(&root.join("Sovpet").join("config.toml"))
+        crate::settings::Store::local().mode()
     }
 
-    fn from_file(path: &Path) -> Self {
+    pub(crate) fn from_file(path: &Path) -> Self {
         let file = match File::open(path) {
             Ok(file) => file,
             Err(e) if e.kind() == ErrorKind::NotFound => return Self::Local,
@@ -102,11 +96,14 @@ fn prepare(
 ) -> Result<(Client, Request), &'static str> {
     let (key, builder) = match mode {
         Mode::DeepSeek if Mode::load() == Mode::DeepSeek => (
-            crate::platform::credentials::deepseek_key().ok_or(MISSING_KEY)?,
+            crate::settings::Store::local().key().ok_or(MISSING_KEY)?,
             client_builder().https_only(true),
         ),
         #[cfg(test)]
-        Mode::Loopback(_) => (String::from("dummy"), client_builder()),
+        Mode::Loopback(_) => (
+            zeroize::Zeroizing::new(String::from("dummy")),
+            client_builder(),
+        ),
         _ => return Err(CONFIG_CHANGED),
     };
     let client = builder.build().map_err(|_| NETWORK_ERROR)?;
@@ -116,7 +113,7 @@ fn prepare(
     Ok((client, request))
 }
 
-const MISSING_KEY: &str = "请检查 Windows 凭据 Sovpet/DeepSeek。";
+const MISSING_KEY: &str = "无法读取 API Key，请到「设置 → 模型与密钥」重新保存。";
 static IN_FLIGHT: Mutex<()> = Mutex::new(());
 
 // The caller supplies only an approved, size-checked PNG. The reply view owns

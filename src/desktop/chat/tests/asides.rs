@@ -50,8 +50,7 @@ async fn exercise(pet: WindowHandle<Pet>, cx: &mut AsyncApp) -> Result<()> {
             .unwrap()
     };
     let visible = |cx: &AsyncApp| pane(cx).is_some_and(|p| p.kind == Kind::Aside);
-    let quiet =
-        |cx: &AsyncApp, value| pet.read_with(cx, |pet, _| pet.tray.set_quiet_for_test(value));
+    let quiet = |cx: &AsyncApp, value| pet.read_with(cx, |pet, _| pet.tray.set_quiet(value));
     wait_for(cx, "first interval armed", |cx| running(cx)).await?;
     let foreground = unsafe { GetForegroundWindow() };
     let checks = Rc::new(Cell::new(0));

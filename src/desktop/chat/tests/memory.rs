@@ -8,7 +8,7 @@ use crate::{
     ai::loopback,
     desktop::{
         self,
-        memory_panel::{Confirm, Panel},
+        settings_panel::{Confirm, Panel},
     },
     memory::{Change, Store},
     platform::tray::Command,
@@ -49,12 +49,12 @@ async fn panel(pet: WindowHandle<Pet>, cx: &mut AsyncApp) -> Result<WindowHandle
     command(pet, cx, Command::Memory)?;
     wait_for(cx, "memory panel", |cx| {
         pet.read_with(cx, |p, cx| {
-            p.memory_panel.is_some() && !p.journal.read(cx).busy && p.pane.is_none()
+            p.settings_panel.is_some() && !p.journal.read(cx).busy && p.pane.is_none()
         })
         .unwrap_or(false)
     })
     .await?;
-    pet.read_with(cx, |p, _| p.memory_panel.unwrap())
+    pet.read_with(cx, |p, _| p.settings_panel.unwrap())
 }
 
 async fn confirm(
@@ -279,6 +279,6 @@ async fn exercise(pet: WindowHandle<Pet>, server: &TcpListener, cx: &mut AsyncAp
         j.request("继续").unwrap().history.turns().is_empty()
     })?);
     desktop::set_pet_visible(pet, cx, false)?;
-    ensure!(pet.read_with(cx, |p, _| p.memory_panel.is_none())?);
+    ensure!(pet.read_with(cx, |p, _| p.settings_panel.is_none())?);
     Ok(())
 }

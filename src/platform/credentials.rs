@@ -1,70 +1,72 @@
 // SPDX-License-Identifier: LicenseRef-MITNC-1.1
 // Rights-Reserved: TDM reserved under EU 2019/790 Art. 4(3), subject to LICENSE
 
-//! Read only the generic credential the user added through Windows Credential Manager.
+//! Current-user DPAPI, not Windows Credential Manager. No interactive prompts.
 
+use anyhow::{Result, ensure};
 use windows::{
-    Win32::Security::Credentials::{
-        CRED_MAX_CREDENTIAL_BLOB_SIZE, CRED_TYPE_GENERIC, CredFree, CredReadW,
+    Win32::{
+        Foundation::{HLOCAL, LocalFree},
+        Security::Cryptography::{
+            CRYPT_INTEGER_BLOB, CRYPTPROTECT_UI_FORBIDDEN, CryptProtectData, CryptUnprotectData,
+        },
     },
-    core::w,
+    core::PCWSTR,
 };
+use zeroize::{Zeroize, Zeroizing};
 
-pub(crate) fn deepseek_key() -> Option<String> {
-    let mut raw = std::ptr::null_mut();
+// Bind this specific provider's file to its purpose. This is not a secret.
+const PURPOSE: &[u8] = b"Sovpet/DeepSeek/v1";
+
+fn blob(bytes: &[u8]) -> CRYPT_INTEGER_BLOB {
+    CRYPT_INTEGER_BLOB {
+        cbData: bytes.len() as u32,
+        pbData: bytes.as_ptr().cast_mut(),
+    }
+}
+
+pub(crate) fn protect(key: &str) -> Result<Zeroizing<Vec<u8>>> {
+    transform(key.as_bytes(), true)
+}
+
+pub(crate) fn unprotect(bytes: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
+    transform(bytes, false)
+}
+
+fn transform(bytes: &[u8], protect: bool) -> Result<Zeroizing<Vec<u8>>> {
+    ensure!(!bytes.is_empty() && bytes.len() <= 16 * 1024);
+    let input = blob(bytes);
+    let purpose = blob(PURPOSE);
+    let mut output = CRYPT_INTEGER_BLOB::default();
+    // Both calls treat the input and optional entropy as read-only. Windows
+    // allocates the result; wipe it before returning the allocation to LocalFree.
     unsafe {
-        CredReadW(w!("Sovpet/DeepSeek"), CRED_TYPE_GENERIC, None, &mut raw).ok()?;
-        // CredReadW owns the blob and the enclosing structure in one allocation.
-        let credential = &*raw;
-        let size = credential.CredentialBlobSize;
-        let key = if credential.CredentialBlob.is_null() || size > CRED_MAX_CREDENTIAL_BLOB_SIZE {
-            None
+        if protect {
+            CryptProtectData(
+                &input,
+                PCWSTR::null(),
+                Some(&purpose),
+                None,
+                None,
+                CRYPTPROTECT_UI_FORBIDDEN,
+                &mut output,
+            )?;
         } else {
-            decode(std::slice::from_raw_parts(
-                credential.CredentialBlob,
-                size as usize,
-            ))
-        };
-        CredFree(raw.cast());
-        key
-    }
-}
-
-fn decode(blob: &[u8]) -> Option<String> {
-    // Passwords saved by the Windows UI are UTF-16LE. Never interpret arbitrary
-    // generic credential data as header text, even if it has the right target.
-    if !blob.len().is_multiple_of(2) {
-        return None;
-    }
-    let blob = blob.strip_suffix(&[0, 0]).unwrap_or(blob);
-    if blob.is_empty()
-        || !blob
-            .chunks_exact(2)
-            .all(|p| p[1] == 0 && p[0].is_ascii_graphic())
-    {
-        return None;
-    }
-    Some(blob.chunks_exact(2).map(|p| char::from(p[0])).collect())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn accepts_only_nonempty_printable_passwords_from_the_windows_ui() {
-        assert_eq!(decode(b"a\0-\0b\0").as_deref(), Some("a-b"));
-        assert_eq!(decode(b"a\0\0\0").as_deref(), Some("a"));
-        for blob in [
-            b"".as_slice(),
-            b"\0\0",
-            b"x",
-            b"x\0\r\0\n\0",
-            b" \0",
-            b"\x01\xd8",
-            b"x\0\0\0y\0",
-        ] {
-            assert!(decode(blob).is_none());
+            CryptUnprotectData(
+                &input,
+                None,
+                Some(&purpose),
+                None,
+                None,
+                CRYPTPROTECT_UI_FORBIDDEN,
+                &mut output,
+            )?;
         }
+        ensure!(!output.pbData.is_null());
+        let data = std::slice::from_raw_parts_mut(output.pbData, output.cbData as usize);
+        let copy = Zeroizing::new(data.to_vec());
+        data.zeroize();
+        let _ = LocalFree(Some(HLOCAL(output.pbData.cast())));
+        Ok(copy)
     }
 }

@@ -15,6 +15,8 @@ mod memory;
 #[cfg(windows)]
 mod platform;
 #[cfg(windows)]
+mod settings;
+#[cfg(windows)]
 mod skin;
 
 #[cfg(windows)]

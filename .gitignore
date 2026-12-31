@@ -24,6 +24,8 @@ GEMINI.md
 .env.*
 !.env.example
 *.key
+*.key.dpapi
+.*.key.dpapi.*.tmp
 *.pem
 *.p12
 *.pfx

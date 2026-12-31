@@ -86,7 +86,7 @@ impl Pet {
     fn asides_enabled(&self) -> bool {
         self.motion.visible
             && self.motion.unlocked
-            && self.memory_panel.is_none()
+            && self.settings_panel.is_none()
             && !self.tray.quiet()
     }
 
@@ -144,20 +144,18 @@ async fn greet(pet: WindowHandle<Pet>, away: Away, cx: &mut AsyncApp) {
     let ready = |state: &Pet| {
         state.ready_for_aside() && session::is_unlocked() && (state.asides.windowed)()
     };
-    let Ok(Some(mode)) = pet.update(cx, |state, _, _| {
-        if state.mode == Mode::InvalidConfig || !ready(state) {
+    let Ok(Some(mode)) = pet.update(cx, |state, _, cx| {
+        let mode = state.mode(cx);
+        if state.preferences.read(cx).busy || mode == Mode::InvalidConfig || !ready(state) {
             diag!(
                 Debug,
                 "return.skip",
                 reason = "unavailable",
-                config_invalid = state.mode == Mode::InvalidConfig
+                config_invalid = mode == Mode::InvalidConfig
             );
             return None;
         }
-        state
-            .asides
-            .reserve(session::uptime())
-            .then_some(state.mode)
+        state.asides.reserve(session::uptime()).then_some(mode)
     }) else {
         return;
     };

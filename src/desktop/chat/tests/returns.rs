@@ -22,7 +22,7 @@ fn return_greetings_in_real_windows() {
 // delay, eligibility checks, worker, bubble and cancellation, not a mock timer.
 fn long_absence(pet: WindowHandle<Pet>, mode: Mode, cx: &mut AsyncApp) -> Result<()> {
     pet.update(cx, |state, _, cx| {
-        state.mode = mode;
+        state.preferences.update(cx, |prefs, _| prefs.mode = mode);
         state.session_changed(pet, Change::Lock, Duration::ZERO, cx);
         state.asides = Default::default();
         // Foreground apps can change while the test is running. Simulate the
@@ -126,14 +126,14 @@ async fn exercise(pet: WindowHandle<Pet>, cx: &mut AsyncApp) -> Result<()> {
 
     long_absence(pet, mode, cx)?;
     let stream = pending(&server, cx).await?;
-    pet.read_with(cx, |state, _| state.tray.set_quiet_for_test(true))?;
+    pet.read_with(cx, |state, _| state.tray.set_quiet(true))?;
     wait_for(cx, "quiet cancels both timers", |cx| !active(cx)).await?;
     ensure!(
         cx.background_executor()
             .spawn(async move { loopback::disconnected(stream) })
             .await
     );
-    pet.read_with(cx, |state, _| state.tray.set_quiet_for_test(false))?;
+    pet.read_with(cx, |state, _| state.tray.set_quiet(false))?;
     wait_for(cx, "quiet off", |cx| active(cx)).await?;
     ensure!(pane(cx).is_none());
 

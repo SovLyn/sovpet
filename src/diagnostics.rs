@@ -22,6 +22,23 @@ use windows::Win32::System::SystemInformation::GetSystemTime;
 static QUEUE: OnceLock<Sender<Record>> = OnceLock::new();
 static DROPPED: AtomicU64 = AtomicU64::new(0);
 
+pub(crate) fn policy() -> (&'static str, &'static str) {
+    #[cfg(debug_assertions)]
+    {
+        let detail = if record_dialogue() {
+            "会将手动纯文字问答写入本机明文日志。设置 SOVPET_LOG_CHAT=0 后启动可关闭正文记录。"
+        } else {
+            "已关闭正文记录，保留详细的请求流程和系统状态变化。"
+        };
+        ("Debug 日志 · 3 天 / 16 MiB", detail)
+    }
+    #[cfg(not(debug_assertions))]
+    (
+        "Release 日志 · 14 天 / 8 MiB",
+        "只保留请求摘要、启停和异常，不记录对话正文。",
+    )
+}
+
 pub(crate) fn next_id() -> u64 {
     static NEXT: AtomicU64 = AtomicU64::new(1);
     NEXT.fetch_add(1, Ordering::Relaxed)

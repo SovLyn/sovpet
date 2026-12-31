@@ -11,8 +11,8 @@ mod chat_input;
 mod journal;
 #[cfg(test)]
 mod manual_lock;
-mod memory_panel;
 mod motion;
+mod settings_panel;
 
 use std::sync::Arc;
 
@@ -72,9 +72,9 @@ struct Pet {
     timer: Option<Task<()>>,
     absence: absence::Absence,
     asides: aside::Asides,
-    mode: Mode,
+    preferences: gpui::Entity<settings_panel::Preferences>,
     journal: gpui::Entity<journal::Journal>,
-    memory_panel: Option<WindowHandle<memory_panel::Panel>>,
+    settings_panel: Option<WindowHandle<settings_panel::Panel>>,
     pane: Option<platform::chat::Pane>,
     picker: Option<platform::capture::Picker>,
     tray: Tray,
@@ -147,8 +147,12 @@ impl Pet {
         }
     }
 
-    fn close_memory_panel(&mut self, cx: &mut App) {
-        if let Some(panel) = self.memory_panel.take() {
+    fn mode(&self, cx: &App) -> Mode {
+        self.preferences.read(cx).mode
+    }
+
+    fn close_settings(&mut self, cx: &mut App) {
+        if let Some(panel) = self.settings_panel.take() {
             let _ = panel.update(cx, |_, window, _| window.remove_window());
         }
     }
@@ -181,7 +185,7 @@ impl Pet {
                 diag!(Debug, "session.pause");
                 self.motion.unlocked = false;
                 self.reset_motion(cx);
-                self.close_memory_panel(cx);
+                self.close_settings(cx);
                 self.dismiss_chat(cx);
                 self.sync_asides(handle, cx);
             }
@@ -301,10 +305,11 @@ fn open_with_store(
     })?;
     diag!(Debug, "tray.ready");
     let pet = Pet {
+        preferences: cx
+            .new(|_| settings_panel::Preferences::new(crate::settings::Store::local(), mode)),
         tray,
-        mode,
         journal: journal::Journal::open(store, cx),
-        memory_panel: None,
+        settings_panel: None,
         breath: skin.breathe.then(|| Breath::from_idle(&skin.idle)),
         idle: render_image(skin.idle),
         happy: skin.happy.map(render_image),
@@ -378,11 +383,11 @@ fn open_with_store(
             } else {
                 let _ = handle.update(cx, |pet, _, cx| {
                     if pet
-                        .memory_panel
+                        .settings_panel
                         .is_some_and(|panel| !windows.contains(&panel.into()))
                     {
-                        diag!(Debug, "memory.panel_closed");
-                        pet.memory_panel = None;
+                        diag!(Debug, "settings.closed");
+                        pet.settings_panel = None;
                     }
                     if pet.pane.is_some_and(|pane| !windows.contains(&pane.window)) {
                         diag!(Debug, "pane.closed");
@@ -427,6 +432,7 @@ fn open_with_store(
                     Command::Toggle => "toggle",
                     Command::Hide => "hide",
                     Command::Memory => "memory",
+                    Command::Settings => "settings",
                     Command::NewConversation => "new_conversation",
                     Command::Chat { restore: true } => "chat_tray",
                     Command::Chat { restore: false } => "chat_pet",
@@ -438,7 +444,7 @@ fn open_with_store(
                 Command::Quit => {
                     let _ = handle.update(cx, |pet, window, cx| {
                         pet.asides = aside::Asides::default();
-                        pet.close_memory_panel(cx);
+                        pet.close_settings(cx);
                         pet.dismiss_chat(cx);
                         window.remove_window();
                     });
@@ -446,16 +452,22 @@ fn open_with_store(
                 }
                 Command::QuietChanged => {
                     let _ = handle.update(cx, |pet, _, cx| {
-                        diag!(Debug, "tray.quiet", enabled = pet.tray.quiet());
+                        let quiet = pet.tray.quiet();
+                        diag!(Debug, "tray.quiet", enabled = quiet);
+                        pet.preferences.update(cx, |prefs, cx| {
+                            prefs.quiet = quiet;
+                            cx.notify();
+                        });
                         pet.sync_asides(handle, cx);
                     });
                     continue;
                 }
                 Command::Hide => false,
                 Command::Toggle => !visible,
-                Command::Memory => {
-                    if unlocked && let Err(error) = memory_panel::open(handle, cx) {
-                        diag!(Warn, "memory.panel_failed", code = error_code(&error));
+                Command::Memory | Command::Settings => {
+                    let memory = matches!(command, Command::Memory);
+                    if unlocked && let Err(error) = settings_panel::open(handle, memory, cx) {
+                        diag!(Warn, "settings.open_failed", code = error_code(&error));
                     }
                     continue;
                 }
@@ -503,7 +515,7 @@ fn set_pet_visible(
         pet.motion.visible = visible;
         diag!(Debug, "pet.visibility", visible = visible);
         if !visible {
-            pet.close_memory_panel(cx);
+            pet.close_settings(cx);
             pet.dismiss_chat(cx);
         }
         pet.reset_motion(cx);
