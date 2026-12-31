@@ -126,7 +126,8 @@ cargo clippy --all-targets --locked -- -D warnings
 
 - **已验证**：[单屏文字交互](docs/development.md#m31-本地文字交互验收)和[官方接口基础聊天](docs/development.md#m32-单模型验证)已通过人工验收。[异常恢复](docs/development.md#m33-异常与恢复)、[主动搭话](docs/development.md#m34-人格与主动发言)和[记忆管理](docs/development.md#m5-连续对话与长期记忆)已通过本机模拟和 Windows 实窗测试。
 - **真实记忆联调**：[三轮接续、新对话重置和重启后召回称呼](docs/development.md#m5-连续对话与长期记忆)已用隔离数据验证，不保证每次都能提取长期记忆。
-- **待人工复核**：[实际框选与云端看图](docs/development.md#m41-手动截图)、[睡眠唤醒与问候](docs/development.md#m42-回归问候)、记忆页中文输入法和长列表操作。
+- **日常体验**：用户反馈[手动截图](docs/development.md#m41-手动截图)和[会话内连续对话](docs/development.md#m5-连续对话与长期记忆)使用正常。
+- **待专项复核**：截图跨屏边界和锁屏清理、[睡眠唤醒与问候](docs/development.md#m42-回归问候)、记忆页中文输入法和长列表操作。
 - **后续专项**：[界面设计、聊天混合 DPI、配置与日志导出](docs/roadmap.md#基本功能跑通后的专项)，包括自定义提示词和 OpenAI／Claude 协议的模型选择。
 
 [首版之后](docs/roadmap.md#首版之后明确要做的-todo)还要做经授权的自主任务感知、自主位置调整、读取系统级通知、定时唤醒对话上下文，以及获取本地时间等简单工具。这些功能目前均未启用。

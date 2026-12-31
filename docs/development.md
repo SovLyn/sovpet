@@ -133,7 +133,7 @@ cargo test --locked --bin sovpet asides_in_real_windows -- --ignored --nocapture
 
 ### M4.1 手动截图
 
-**本机模拟通过，不代表已验证真实桌面取图或云端看图。** 下列测试不读取桌面像素、真实凭据或个人配置，不访问模型。最后一条使用实际 GPUI 窗口，要求解锁桌面和 Explorer 托盘，请单独运行。
+**用户反馈手动截图日常使用正常。** 未逐项确认以下边界场景，也未单独记录真实看图请求的验收结果。下列测试不读取桌面像素、真实凭据或个人配置，不访问模型。最后一条使用实际 GPUI 窗口，要求解锁桌面和 Explorer 托盘，请单独运行。
 
 ```sh
 cargo test --locked --bin sovpet platform::capture
@@ -146,7 +146,7 @@ cargo test --locked --bin sovpet loopback_chat_in_real_windows -- --ignored
 - 合成图检查 PNG 和缩略图的一致性、预览绘制之前不能发送、过期结果不附图。回环接口验证图文及仅图片请求、准备期间取消、失败后手动发送不带旧图。
 - 实窗测试在 `Mode::Loopback` 下用不同颜色的合成图替代整个框选取图步骤。向测试自己的 HWND 发送鼠标和键盘消息，覆盖截图按钮、预览尺寸、移除、重截、草稿保留、Enter 和「发送图文」两种确认方式，服务端核对图像内容并返回模拟回复。
 
-**待用户人工验收：** 在没有敏感信息的测试画面上，启用 DeepSeek 后打开「聊一聊」。`--builtin` 只选择皮肤，不关闭云端。
+**专项复核清单：** 在没有敏感信息的测试画面上，启用 DeepSeek 后打开「聊一聊」。`--builtin` 只选择皮肤，不关闭云端。
 
 - [ ] 先写字再框选，检查角色和输入栏临时收起，选区与预览一致、不带遮罩；从任一显示器开始，越界不截入相邻屏。画面不冻结。
 - [ ] 框选时 Esc、右键或等 60 秒应回到原文字草稿；重截再取消不恢复旧图。预览时移除、切窗、隐藏、锁屏后不显示旧图。检查输入法选词和 Ctrl＋Enter 不误发。
@@ -177,7 +177,7 @@ cargo test --locked --bin sovpet return_greetings_in_real_windows -- --ignored
 
 ### M5 连续对话与长期记忆
 
-**已通过临时库、回环和 Windows 实窗测试。** 依赖 `rusqlite` 0.44.0 与 `libsqlite3-sys` 0.41.0（均为 MIT），启用 `bundled` 编译随附 SQLite，无需另装数据库服务。下列测试不访问个人数据库或官方接口。最后一条需要解锁桌面和 Explorer 托盘，单独执行。
+**用户反馈同一次运行内的连续对话使用正常。** 这项反馈不涉及跨重启的长期记忆与管理页操作。另已通过临时库、回环和 Windows 实窗测试。依赖 `rusqlite` 0.44.0 与 `libsqlite3-sys` 0.41.0（均为 MIT），启用 `bundled` 编译随附 SQLite，无需另装数据库服务。下列测试不访问个人数据库或官方接口。最后一条需要解锁桌面和 Explorer 托盘，单独执行。
 
 ```sh
 cargo test --locked --bin sovpet memory::tests
