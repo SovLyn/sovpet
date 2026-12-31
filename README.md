@@ -140,15 +140,15 @@ cargo clippy --all-targets --locked -- -D warnings
 交互式 Windows 桌面另可执行 `cargo test --locked --test windows_smoke -- --ignored`，会依次启动并关闭芽芽和团雪。
 测试覆盖范围、人工复核项与 Release 占用记录见 [开发文档](docs/development.md)。
 
-## 接下来做什么
+## 验证范围与后续计划
 
 - **已验证**：[单屏文字交互](docs/development.md#m31-本地文字交互验收)和[官方接口基础聊天](docs/development.md#m32-单模型验证)已通过人工验收。[异常恢复](docs/development.md#m33-异常与恢复)、[主动搭话](docs/development.md#m34-人格与主动发言)和[记忆管理](docs/development.md#m5-连续对话与长期记忆)已通过本机模拟和 Windows 实窗测试。
-- **真实记忆联调**：[三轮接续、新对话重置和重启后召回称呼](docs/development.md#m5-连续对话与长期记忆)已用隔离数据验证，不保证每次都能提取长期记忆。
-- **日常体验**：用户反馈[手动截图](docs/development.md#m41-手动截图)、[会话内连续对话](docs/development.md#m5-连续对话与长期记忆)、[查询当前时间和定时提醒](#查时间和定时提醒)使用正常。
-- **待专项复核**：截图跨屏边界和锁屏清理、[睡眠唤醒与问候](docs/development.md#m42-回归问候)、记忆页中文输入法和长列表操作。
+- **连续对话与记忆**：使用隔离数据完成 DeepSeek 接口联调，覆盖[三轮对话接续、新对话重置和重启后召回称呼](docs/development.md#m5-连续对话与长期记忆)。模型不保证每次都能提取长期记忆。
+- **时间工具**：[当前时间查询和一次性提醒](docs/development.md#时间工具与本地提醒)可用。提醒到期后由本机显示气泡，无需再次请求模型。
+- **待专项复核**：[手动截图](docs/development.md#m41-手动截图)的跨屏边界和锁屏清理、[睡眠唤醒与问候](docs/development.md#m42-回归问候)、休眠后补提醒、记忆页中文输入法和长列表操作。
 - **后续专项**：[界面设计、聊天混合 DPI、配置与日志导出](docs/roadmap.md#基本功能跑通后的专项)，包括 OpenAI／Claude 协议的模型选择。
 
-[首版之后](docs/roadmap.md#首版之后明确要做的-todo)还要做经授权的自主任务感知、自主位置调整、读取系统级通知和定时唤醒模型续聊。这些功能目前均未启用，与已支持的本地定时提醒不同。
+[后续版本规划](docs/roadmap.md#首版之后明确要做的-todo)包括经授权的自主任务感知、自主位置调整、系统通知读取和定时唤醒模型续聊。以上功能均未启用。
 
 ## 技术方向
 
