@@ -46,7 +46,7 @@ jobs:
           digest=$(sha256sum --binary "$archive")
           [[ "${digest%% *}  $archive" == "$(<"$archive.sha256")" ]] || { echo 'Checksum mismatch'; exit 1; }
 
-          commit=$(gh api "repos/$GITHUB_REPOSITORY/commits/tags/$TAG" --jq .sha)
+          commit=$(gh api "repos/$GITHUB_REPOSITORY/commits/refs/tags/$TAG" --jq .sha)
           [[ "$commit" == "$GITHUB_SHA" ]] || { echo 'Tag moved since checkout'; exit 1; }
           releases=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" --jq '.[].tag_name')
           if grep -Fxq -- "$TAG" <<< "$releases"; then
